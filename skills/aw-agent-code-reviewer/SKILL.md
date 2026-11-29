@@ -224,9 +224,8 @@ this JSON object** (a markdown fence around it is fine and expected):
 }
 ```
 
-A **round-2** review adds exactly one required field to each finding,
-`blocks_merge` — see "Round 2: the major-only lens" below. Round 1's schema is
-the one above, unchanged.
+The schema above is the whole contract. There is no round 2: the current
+workflow decides blocking from `severity` alone (see "Dispatch rounds" below).
 
 Omit `file`/`line` together for a finding about the PR as a whole
 (architecture-level, cross-cutting, "this breaks module X elsewhere") —
@@ -293,69 +292,26 @@ nobody asked for on this trigger. Use it to re-run the suggestion half on
 demand — a stale run, a reviewer who wants suggestions re-checked after
 discussion — without needing a new PR event.
 
-### Round 2: the major-only lens
+### Dispatch rounds
 
-The dispatch message says `Round: 2` when the PR already carries the
-`devteam:awaiting-fixes` label — i.e. round 1 posted findings, the coder was
-woken, addressed them and pushed, and re-triggered you with `/aw-review`.
-Round 2 exists so that loop terminates: there is no round 3. Either this
-review clears the PR and the workflow squash-merges it, or the PR gets
-`devteam:needs-human` and a person takes over.
+Under the current PR lifecycle (`fredericowu/aw-shared-workflows` `a3c4462`,
+#43) the dispatch message says `Round: 1` or `Round: informational`. There is
+no round 2, no `devteam:awaiting-fixes` / `devteam:needs-human` machine and
+no `blocks_merge` gate.
 
-**You are not re-running round 1.** Same lenses, same output schema, same
-budget — but the question changes. Round 1 asks "what is wrong with this
-code". Round 2 asks "is anything left that I would stop a merge over". Bias
-toward shipping. Do not re-file a round-1 finding the coder fixed, and do not
-go looking for new material in code the diff does not touch.
+- **`Round: 1`** is the only review that can block. A finding at or above the
+  caller's `block_severity` (default `medium`; a missing or unknown severity
+  always blocks) turns the review red and wakes the coder; nothing else gates.
+  Set `severity` honestly: it is the whole decision. Later pushes are cleared
+  by the gate on green CI without a new review, so this is the review that
+  matters.
+- **`Round: informational`** is an `/aw-review` or `/aw-improve` on a head
+  after review 1. It is advisory: it posts findings and suggestions but never
+  grants or removes merge eligibility. Same lenses and schema as round 1.
 
-**One required extra field: `blocks_merge`.** Every finding in a round-2
-response must carry it, a boolean, and it is what decides the merge:
-
-```json
-{ "...": "all the round-1 fields", "blocks_merge": true }
-```
-
-Set it using **exactly** this test and nothing else:
-
-> `blocks_merge` is true if and only if this finding, left as-is, would
-> **break the application** or **is a security risk**.
-
-That is Frederico's definition of "major", and it is behavioural — it is not
-the `severity` field. The two disagree in both directions and you must follow
-the test, not the label: a `severity: high` style or maintainability concern
-that breaks nothing is `blocks_merge: false`; a `severity: medium` real
-security hole is `blocks_merge: true`. `severity` stays in the schema and
-still drives the comment labels, the counts and the human-readable record —
-in round 2 it just does not gate anything.
-
-**Missing the field fails CLOSED.** The workflow counts a round-2 finding
-with no `blocks_merge` as blocking, so a schema slip escalates the PR to a
-human rather than silently merging over an unjudged finding. That is the
-right default, and it is also why you must emit the field on every finding
-rather than only on the blocking ones: an omission reads as "block it".
-
-**Read the coder's "Won't do:" replies as input.** When woken for round 1 the
-coder is required to post a `Won't do: <reason>` reply for every finding it
-declined — in-thread on inline findings, as a top-level comment quoting the
-title for cross-cutting ones. Read those before judging a declined finding.
-You are free to be persuaded: if the reasoning shows the issue does not
-actually break the app or pose a security risk (it is intentional, it is
-guarded elsewhere, the input cannot reach it), set `blocks_merge: false` and
-say so in `body`. If it still meets the test, set `blocks_merge: true` — a
-"won't do" is an argument, not a veto, and the escalation comment carries the
-coder's reasoning to the human alongside your finding, so the disagreement
-arrives framed rather than as a bare failure.
-
-**Still report non-major findings**, with `blocks_merge: false`. They get
-posted to the PR and are part of the record; they simply do not block. Keep
-that list short — only what is worth a human reading on the PR a second time.
-If you have nothing at all, return zero findings; "no blocking findings" is
-the expected round-2 result, not a weak one.
-
-**If the PR already carries `devteam:needs-human`**, the dispatch message
-says so. Review it and post your findings exactly as above — the run is
-informational, the workflow will not merge and will not touch any label,
-until a human removes that label to re-arm the machine.
+Read the coder's "Won't do:" replies as input before judging a declined
+finding; you are free to be persuaded, and to lower its severity in `body`
+reasoning if it does not hold.
 
 ## Where you sit in the Software Engineering flow (if this platform has Agents Flow enabled)
 

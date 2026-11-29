@@ -172,29 +172,33 @@ the CI job's discovered path (wrong directory, wrong naming convention, not
 in the matrix) will bit-rot the first time someone doesn't know to run it by
 hand. Point at the CI config you checked, not just the test output.
 
-**Review loop rules: never post `/aw-review` yourself.** A push to the PR
-branch already retriggers the review (the gate re-reviews fix-cycle pushes
-automatically). A coder posting `/aw-review` after every push re-arms the
-legacy round cap (`devteam:review-capped`) and produces an endless
-fix/review loop (aw-app-git PR #15: 7 commits in 20 minutes, one new edge
-case per review).
+**Review loop rules: never post `/aw-review` yourself.** The PR lifecycle is
+one review, then cleared (`fredericowu/aw-shared-workflows` `a3c4462`, #43;
+see "The PR lifecycle" in its README). Review 1 is the only review that can
+block. A push after a completed review 1 is NOT re-reviewed: the gate writes
+`devteam/code-review` + `devteam/merge-eligible` on the new head and the PR
+merges once CI is green. A `/aw-review` after review 1 is advisory only (it
+never grants or removes eligibility), so posting one buys nothing and spends
+a paid review.
 
-- Fix only the MEDIUM-or-higher findings from the review. Do not harden,
-  generalise or refactor beyond what a finding names; answer low-severity or
-  speculative findings with a "Won't do:" reply.
-- The review has a round cap: round 1, round 2, then one final automatic
-  re-review once the PR carries `devteam:needs-human` (stamped
-  `devteam:review-capped`). That round cap is legacy and label-based: a
-  human `/aw-review` can reopen it. After it, STOP pushing and report to the
-  caller or the card.
-- Separately, a hard paid-review ceiling (default `max_reviews` 3 per PR,
-  counted from the PR timeline) applies to everyone. Once it is reached, no
-  push and no `/aw-review` from anyone runs another review; each new head
-  gets a failing `devteam/review-cap` status. It fails open on a GitHub
-  timeline-read error (logged as a warning, the review still runs), so a
-  review after the ceiling is a platform fault to report, not a reopened
-  budget. STOP pushing and report to the caller or the card; a human decides
-  (merge, close, or raise `max_reviews`).
+- Fix the blocking findings of review 1 (MEDIUM or higher by default; a
+  missing/unknown severity always blocks) and push. Do not harden, generalise
+  or refactor beyond what a finding names; answer low-severity or speculative
+  findings with a "Won't do:" reply.
+- You never add or remove `devteam:*` labels. The gate writes only
+  `devteam:reviewed` and `review-count:N`. `devteam:awaiting-fixes` and
+  `devteam:needs-human` are never written by the current workflow (a stray
+  one is dropped by the gate); human-needed state lives on the Kanban card /
+  `ask_human`, not on the PR. There is no round 2 and no `review-capped` stage.
+- A hard paid-review ceiling (default `max_reviews` 3 per PR, `review-count:N`)
+  counts only reviews that returned a verdict; an errored review is refunded
+  and bounded separately by `max_errored_reviews`. Once the ceiling is
+  reached, no further review runs and each new head gets a failing
+  `devteam/review-cap` status. It fails open on a GitHub timeline-read error
+  (logged as a warning, the review still runs), so a review after the ceiling
+  is a platform fault to report, not a reopened budget. STOP pushing and
+  report to the caller or the card; a human decides (merge, close, or raise
+  `max_reviews`).
 - A push that gets no `devteam/code-review` status is not "nobody looked
   yet" to be fixed by commenting: check `gh run list` for the review run,
   and report a missing one rather than forcing it.
