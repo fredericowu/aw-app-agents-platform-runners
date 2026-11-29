@@ -193,12 +193,14 @@ a paid review.
 - A hard paid-review ceiling (default `max_reviews` 3 per PR, `review-count:N`)
   counts only reviews that returned a verdict; an errored review is refunded
   and bounded separately by `max_errored_reviews`. Once the ceiling is
-  reached, no further review runs and each new head gets a failing
-  `devteam/review-cap` status. It fails open on a GitHub timeline-read error
-  (logged as a warning, the review still runs), so a review after the ceiling
-  is a platform fault to report, not a reopened budget. STOP pushing and
-  report to the caller or the card; a human decides (merge, close, or raise
-  `max_reviews`).
+  reached, the gate refuses further paid reviews (a new head can get a
+  failing `devteam/review-cap` status). Still push the fixes for a completed
+  review 1 as usual: on a new non-draft head the gate can clear the push
+  before it checks the review budget. If review 1 never produced a verdict
+  and the gate reports the cap, stop requesting reviews and report it to the
+  caller or the card; a human decides (merge, close, or raise `max_reviews`).
+  The cap fails open on a GitHub timeline-read error (logged as a warning,
+  the review still runs); that is a platform fault to report, not extra budget.
 - A push that gets no `devteam/code-review` status is not "nobody looked
   yet" to be fixed by commenting: check `gh run list` for the review run,
   and report a missing one rather than forcing it.

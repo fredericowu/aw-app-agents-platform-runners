@@ -305,9 +305,10 @@ no `blocks_merge` gate.
   Set `severity` honestly: it is the whole decision. Later pushes are cleared
   by the gate on green CI without a new review, so this is the review that
   matters.
-- **`Round: informational`** is an `/aw-review` or `/aw-improve` on a head
-  after review 1. It is advisory: it posts findings and suggestions but never
-  grants or removes merge eligibility. Same lenses and schema as round 1.
+- **`Round: informational`** is an `/aw-improve` at any stage, or an
+  `/aw-review` after review 1. It posts advisory findings and suggestions
+  without changing merge eligibility. Same schema as round 1; follow the
+  `/aw-improve` lens rules above for that trigger.
 
 Read the coder's "Won't do:" replies as input before judging a declined
 finding; you are free to be persuaded, and to lower its severity in `body`
