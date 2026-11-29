@@ -526,3 +526,41 @@ def test_planned_loop_passes_card_scope(monkeypatch):
 def test_planned_loop_without_platform_reports_instead_of_guessing():
     result = _run(_ctx(FakeBoard()), ["planned"])
     assert "platform client" in result["planned"]["error"]
+
+
+# ── attention_dry_run door (S1): forced dry run, awaits the full result ──
+
+def test_attention_dry_run_loop_forces_dry_run_and_leaves_attention_alone(monkeypatch):
+    seen = {}
+
+    async def fake(board, platform, **kw):
+        seen.update(kw)
+        return {"has_work": True, "considered": 1, "dispatched": 0, "dry_run": True, "results": []}
+
+    monkeypatch.setattr(wl.kanban_dispatch, "sweep_attention", fake)
+    result = _run(_ctx(FakeBoard(), dry_run=False, platform=object(), intake_live=True),
+                  ["attention_dry_run"])
+    assert seen["dry_run"] is True and seen["intake_live"] is True and "plan_slug" not in seen
+    assert result["loops_skipped"] == [] and result["attention_dry_run"]["dry_run"] is True
+    assert "attention" in wl.LOOP_FUNCS and wl.LOOP_FUNCS["attention"] is not wl.LOOP_FUNCS["attention_dry_run"]
+
+
+def test_attention_dry_run_loop_without_platform_reports_instead_of_guessing():
+    result = _run(_ctx(FakeBoard()), ["attention_dry_run"])
+    assert "platform client" in str(result)
+
+
+def test_attention_dry_run_loop_honors_page_id(monkeypatch):
+    seen = {}
+
+    async def fake(board, platform, **kw):
+        seen["gate"] = board.need_attention(limit=5, reping=False)
+        return {"dry_run": True, "results": []}
+
+    monkeypatch.setattr(wl.kanban_dispatch, "sweep_attention", fake)
+    monkeypatch.setattr(wl, "_single_card_attention_source",
+                        lambda board, pid: {"has_work": True, "cards": [{"page_id": pid}]})
+    board = FakeBoard()
+    board.need_attention = lambda **kw: {"cards": [{"page_id": "other"}]}
+    _run(_ctx(board, page_id="requested", platform=object()), ["attention_dry_run"])
+    assert [c["page_id"] for c in seen["gate"]["cards"]] == ["requested"]

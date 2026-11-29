@@ -1024,6 +1024,7 @@ async def _list_tools() -> list[Tool]:
                           "point) passes through to the Need-Human re-ping branch.\n"
                           "- `ready`: thinly wraps the existing `run_ready_cards` sweep.\n"
                           "- `planned`: Planned-intake selection report (which Planned cards would be pulled, which child to which agent, or the skip reason). ALWAYS a dry run; moves nothing.\n"
+                          "- `attention_dry_run`: what the Project Manager attention sweep would do per card (dispatch or skip reason, size holds from the read-only list). ALWAYS a dry run: reminders off, no writes, no dispatch; awaits the full result. Pass `intake_live` to state the planned_intake_live value the report should assume.\n"
                           "- `plans`: a reserved enum value, not implemented yet — requesting "
                           "it comes back in `loops_skipped` as `\"plans: not implemented\"`, "
                           "never an error, so a caller can opt in early.\n\n"
@@ -1044,13 +1045,15 @@ async def _list_tools() -> list[Tool]:
              inputSchema={"type": "object",
                           "properties": {
                               "loops": {"type": "array", "items": {"type": "string"},
-                                       "description": "Which sections to run: deploy, attention, ready, planned, plans. Default [\"deploy\",\"attention\"]. plans is reserved — not yet implemented."},
+                                       "description": "Which sections to run: deploy, attention, ready, planned, attention_dry_run, plans. Default [\"deploy\",\"attention\"]. plans is reserved — not yet implemented."},
                               "page_id": {"type": "string",
                                          "description": "Restrict every requested loop to this one card instead of scanning."},
                               "limit": {"type": "integer", "default": 10,
                                        "description": "Attention-loop candidate cap (clamped 1-25) and ready-loop sweep limit."},
                               "max_cards": {"type": "integer", "default": 25,
                                            "description": "Deploy-loop max cards per status when scanning the lane."},
+                              "intake_live": {"type": "boolean", "default": False,
+                                             "description": "attention_dry_run only: the planned_intake_live workspace setting to assume (epic-managed rows depend on it). Echoed in the report."},
                               "reping": {"type": "boolean", "default": True,
                                         "description": "Re-ping a Need Human card whose last human ping is >=12h old. Defaults true here (unlike the old list_kanban_cards_need_attention, which defaults false) — work_loop IS the keep-things-in-motion entry point."},
                               "dry_run": {"type": "boolean", "default": False,
@@ -3878,7 +3881,8 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             ctx = work_loop_mod.WorkLoopContext(
                 board=_board_client(), list_runs=_list_runs, now=time.time(),
                 dry_run=dry_run, page_id=page_id, limit=limit, max_cards=max_cards,
-                reping=reping, platform=kanban_dispatch.PlatformClient(c, BASE))
+                reping=reping, platform=kanban_dispatch.PlatformClient(c, BASE),
+                intake_live=bool(args.get("intake_live")))
             # run_work_loop never raises BoardUnavailable itself — every loop
             # catches it internally and reports it in `errors` (code-review
             # finding, PR #36: a try/except here around this call was dead
