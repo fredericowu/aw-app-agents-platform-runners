@@ -85,6 +85,22 @@ DEFAULT_TARGET_SLUG = "system-investigations"
 # stuck card can tell who was holding the lease when it stopped.
 CLAIM_SIDE = "mt"
 
+# Candidate selection for sweep_attention. "gate" is the cadence today (the board's attention
+# gate). "dossier" (opt-in per call, dark until the workflow's sweep node asks for it) sources
+# candidates from AP-MT's stale-card facts instead.
+SELECTION_GATE = "gate"
+SELECTION_DOSSIER = "dossier"
+ATTENTION_SELECTIONS = (SELECTION_GATE, SELECTION_DOSSIER)
+# (AP-MT status alias, min idle hours): In Progress idle 2h, Need Human idle 24h (decisions Q4).
+DOSSIER_PASSES = (("running", 2.0), ("need_human", 24.0))
+DOSSIER_PAGE_SIZE = 20          # AP-MT STALE_MAX_COUNT
+DOSSIER_MAX_PAGES = 5           # per status: bounds one tick to 100 cards per status
+DOSSIER_TIMEOUT_S = 100.0       # above AP-MT's 90s stale budget
+# Agents whose runs do not reset a card's idle clock. Explicit (AP-MT's default is the same);
+# it never affects in-flight, which AP-MT computes over every run.
+DOSSIER_EXCLUDE_AGENTS = "manager"
+PARKED_RECHECK_HOURS = 24.0     # a human-judged SweepBlock parks a card this long (decision Q3)
+
 _SKILL_HINT = ("Load skill aw-kanban before acting on this card — it's the tool "
                "reference for the aw-kanban MCP (how to call the tools, the "
                "page_id from NOTION_TASK_ID).")
@@ -469,6 +485,11 @@ async def size_hold(platform, page_id: str) -> dict | None:
     return None
 
 
+class DossierUnavailable(RuntimeError):
+    """AP-MT's stale-card facts could not be read completely. Dossier selection fails closed on
+    this: the tick is skipped and reported, never widened to every card."""
+
+
 class PlatformClient:
     """The narrow slice of agents-platform the sweep needs.
 
@@ -521,6 +542,40 @@ class PlatformClient:
         # at the cap, a card missing from the list is unknown, not unheld.
         return {"mode": body.get("mode"), "holds": holds,
                 "capped": len(body.get("holds") or []) >= SIZE_HOLDS_LIST_CAP}
+
+    async def stale_facts(self, *, statuses: str, min_idle_hours: float, offset: int = 0,
+                          count: int = DOSSIER_PAGE_SIZE, exclude_agents: str = DOSSIER_EXCLUDE_AGENTS,
+                          exclude_run_id: str | None = None) -> dict:
+        """One page of AP-MT's stale-card facts (``GET /api/runs/cost-analytics``, filter_stale +
+        facts_only, honoring the LastSweptAt stamp). Read-only. Raises ``DossierUnavailable``
+        for anything that is not a complete answer, so the caller can fail closed."""
+        params = {"filter_stale": "true", "facts_only": "true", "honor_stamp": "true",
+                  "statuses": statuses, "min_idle_hours": str(min_idle_hours),
+                  "filter_stale_count": str(count), "offset": str(offset),
+                  "exclude_agents": exclude_agents}
+        if exclude_run_id:
+            params["exclude_run_id"] = exclude_run_id
+        try:
+            resp = await self._c.get(f"{self._base}/api/runs/cost-analytics", params=params,
+                                     timeout=DOSSIER_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001
+            raise DossierUnavailable(f"dossier request failed: {type(exc).__name__}: {exc}") from exc
+        if resp.status_code != 200:
+            raise DossierUnavailable(f"dossier request failed (HTTP {resp.status_code})")
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise DossierUnavailable("dossier response was not JSON") from exc
+        stale = body.get("stale") if isinstance(body, dict) else None
+        cards = body.get("cards") if isinstance(body, dict) else None
+        if not isinstance(stale, dict) or not isinstance(cards, list):
+            raise DossierUnavailable("dossier response is not the stale-facts shape")
+        if any(isinstance(c, dict) and ("runs" in c or "totals" in c) for c in cards):
+            # An AP-MT that predates facts_only ignores it and answers with full dossiers.
+            raise DossierUnavailable("AP-MT does not support facts_only")
+        if stale.get("budget_exhausted"):
+            raise DossierUnavailable("dossier budget exhausted before the list was complete")
+        return body
 
     async def plan(self, plan_slug: str) -> dict | None:
         """The Plan row, or None when no such Plan exists (404)."""
@@ -833,6 +888,19 @@ _DRIVER_BRIEF_TEMPLATE = (
 _DRIVER_BRIEF = _DRIVER_BRIEF_TEMPLATE.replace("{epic}", _DRIVER_BRIEF_EPIC)
 _DRIVER_BRIEF_INTAKE = _DRIVER_BRIEF_TEMPLATE.replace("{epic}", _DRIVER_BRIEF_EPIC_INTAKE)
 
+# Dossier selection only: the rules live in the aw-agent-project-manager skill, so the brief
+# names the skill, why the card was picked and the facts, plus the epic line (unchanged).
+_DRIVER_BRIEF_SHORT_TEMPLATE = (
+    "You are the Project Manager driving this card. Nothing else will pick it up. Follow the "
+    "aw-agent-project-manager skill: it holds the rules and overrides this note. Below are why "
+    "the card was picked and the server facts for it; revalidate the blocker from evidence "
+    "before routing, pass this card's page_id on every dispatch, and end the turn with one "
+    "dispatch/resume, one pending ask_human, or mark_flow_done.\n"
+    "Epics: {epic}"
+)
+_DRIVER_BRIEF_SHORT = _DRIVER_BRIEF_SHORT_TEMPLATE.replace("{epic}", _DRIVER_BRIEF_EPIC)
+_DRIVER_BRIEF_SHORT_INTAKE = _DRIVER_BRIEF_SHORT_TEMPLATE.replace("{epic}", _DRIVER_BRIEF_EPIC_INTAKE)
+
 
 def human_judged_block(sweep_block: str | None) -> str | None:
     """The detail of a SweepBlock that says an agent concluded only a human can act, else None.
@@ -848,7 +916,8 @@ def human_judged_block(sweep_block: str | None) -> str | None:
     return None
 
 
-def build_driver_input(card: dict, summary: dict | None = None, *, intake_live: bool = False) -> str:
+def build_driver_input(card: dict, summary: dict | None = None, *, intake_live: bool = False,
+                       facts: dict | None = None) -> str:
     """The per-card prompt for the attention driver: the standing brief, why
     the board flagged the card, then the card itself (same body/comments
     layout every other dispatch uses)."""
@@ -856,7 +925,11 @@ def build_driver_input(card: dict, summary: dict | None = None, *, intake_live: 
                if summary and summary.get(k) not in (None, "", [])}
     why = ("Why the board flagged it: " + json.dumps(flagged, default=str)
            if flagged else "")
-    brief = _DRIVER_BRIEF_INTAKE if intake_live else _DRIVER_BRIEF
+    if facts is not None:  # dossier selection: short brief + the facts it picked the card on
+        brief = _DRIVER_BRIEF_SHORT_INTAKE if intake_live else _DRIVER_BRIEF_SHORT
+        why = "\n".join(p for p in (why, "Dossier facts: " + json.dumps(facts, default=str)) if p)
+    else:
+        brief = _DRIVER_BRIEF_INTAKE if intake_live else _DRIVER_BRIEF
     return "\n\n".join(p for p in (brief, why, build_run_input(card)) if p)
 
 
@@ -866,6 +939,8 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                           dry_run: bool = False,
                           plan_slug: str | None = None,
                           intake_live: bool = False,
+                          selection: str = SELECTION_GATE,
+                          exclude_run_id: str | None = None,
                           default_target_slug: str = DEFAULT_TARGET_SLUG) -> dict:
     """Fire one driver prompt per card the board says needs attention.
 
@@ -885,14 +960,46 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     setting ``planned_intake_live``). Only then does attention leave an intake-managed epic
     alone and tell the Project Manager not to dispatch its children; otherwise nothing would
     dispatch them.
+
+    ``selection`` picks where candidates come from. ``"gate"`` (the default, the cadence today)
+    is the board's attention gate. ``"dossier"`` is opt-in per call: candidates are AP-MT's
+    stale-card facts (In Progress idle 2h, Need Human idle 24h, LastSweptAt honored, any active
+    run blocks), the gate is never read (so no reminder is sent or stamped), a human-judged
+    SweepBlock parks a Need Human card only until answered or 24h old, and the short brief is
+    used. If the dossier cannot be read completely the tick is skipped and reported
+    (``skipped_tick``); it never falls back to every card. ``exclude_run_id`` is the caller's own
+    run, left out of the in-flight facts.
     """
+    if selection not in ATTENTION_SELECTIONS:
+        raise ValueError(f"selection must be one of {', '.join(ATTENTION_SELECTIONS)}")
+    dossier = selection == SELECTION_DOSSIER
     started = asyncio.get_running_loop().time()  # the route's 24s clock starts with this task
-    annotator = await _open_annotator(platform, plan_slug) if plan_slug and not dry_run else None
-    # A dry run must not send the human reminder or stamp LastHumanPingAt/HumanPingCount, and
-    # the gate does both when reping is true. Live calls keep reping on (the cadence).
-    attention = await asyncio.to_thread(board.need_attention, limit=limit, reping=not dry_run)
-    cards = attention.get("cards") if isinstance(attention, dict) else None
-    cards = cards if isinstance(cards, list) else []
+    annotator = None
+    dossier_report: dict | None = None
+    if dossier:
+        try:
+            cards, dossier_report = await _dossier_candidates(
+                platform, limit=limit, exclude_run_id=exclude_run_id)
+        except DossierUnavailable as exc:
+            log.warning("attention sweep: dossier unavailable, tick skipped: %s", exc)
+            out = {"has_work": False, "considered": 0, "dispatched": 0, "dry_run": dry_run,
+                   "selection": selection, "skipped_tick": True, "results": [],
+                   "dossier": {"available": False, "error": str(exc)[:300]}}
+            if dry_run:
+                out["reping"] = False
+                out["intake_live"] = intake_live
+            elif plan_slug:
+                out["annotation"] = {"annotated": 0, "reason": "dossier-unavailable"}
+            return out
+        if plan_slug and not dry_run:
+            annotator = await _open_annotator(platform, plan_slug)
+    else:
+        annotator = await _open_annotator(platform, plan_slug) if plan_slug and not dry_run else None
+        # A dry run must not send the human reminder or stamp LastHumanPingAt/HumanPingCount, and
+        # the gate does both when reping is true. Live calls keep reping on (the cadence).
+        attention = await asyncio.to_thread(board.need_attention, limit=limit, reping=not dry_run)
+        cards = attention.get("cards") if isinstance(attention, dict) else None
+        cards = cards if isinstance(cards, list) else []
     results: list[dict] = []
     if cards and not dry_run:
         await platform.validate_agent(agent_slug)
@@ -924,18 +1031,35 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     async def _one(summary: dict) -> dict:
         page_id = summary.get("page_id") or ""
         row: dict = {"page_id": page_id, "title": summary.get("title")}
+        facts = summary.get("dossier_facts") if dossier else None
+        if dossier:
+            row.update({"picked_because": summary.get("reason"), "facts": facts})
         async with sem:
             try:
-                parked = _parked_on_human(summary)
-                if parked:
-                    return {**row, "skipped": "parked-on-human", "detail": parked}
-                latest = await platform.latest_run(page_id)
-                if latest and latest.get("status") in ACTIVE_RUN_STATUSES:
-                    return {**row, "skipped": "run-already-in-flight", "run_id": latest.get("id")}
+                if dossier:
+                    if summary.get("fresh_activity"):
+                        return {**row, "skipped": "fresh-activity", "detail": summary["fresh_activity"]}
+                    active = await _active_run(platform, page_id, exclude_run_id)
+                    if active or (facts or {}).get("any_run_in_flight"):
+                        return {**row, "skipped": "run-already-in-flight",
+                                "run_id": (active or {}).get("id")}
+                else:
+                    parked = _parked_on_human(summary)
+                    if parked:
+                        return {**row, "skipped": "parked-on-human", "detail": parked}
+                    latest = await platform.latest_run(page_id)
+                    if latest and latest.get("status") in ACTIVE_RUN_STATUSES:
+                        return {**row, "skipped": "run-already-in-flight", "run_id": latest.get("id")}
                 card = {**summary, **(await asyncio.to_thread(board.card, page_id))}
                 row["title"] = card.get("title")
                 questions, _err = await lookup
-                parked = _parked_on_human(card) or _parked_by_question(card, questions)
+                if dossier:
+                    parked, note = _dossier_parked(card, (facts or {}).get("ask_human"))
+                    parked = parked or _parked_by_question(card, questions)
+                    if note:
+                        row["note"] = note
+                else:
+                    parked = _parked_on_human(card) or _parked_by_question(card, questions)
                 if parked:
                     return {**row, "skipped": "parked-on-human", "detail": parked}
                 if QA_FINDINGS_TAG in _card_tags(card):
@@ -946,7 +1070,7 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                     return {**row, "skipped": "epic-managed-by-intake", "detail": managed}
                 path, payload = dispatch_payload(
                     {**card, "agent_slug": agent_slug, "workflow_slug": ""},
-                    build_driver_input(card, summary, intake_live=intake_live),
+                    build_driver_input(card, summary, intake_live=intake_live, facts=facts),
                     default_target_slug=default_target_slug)
                 if dry_run:
                     holds, _mode, err, capped = await dry_holds
@@ -981,6 +1105,9 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     dispatched = sum(1 for r in results if r.get("run_id") and not r.get("skipped"))
     out = {"has_work": bool(cards), "considered": len(results), "dispatched": dispatched,
            "dry_run": dry_run, "results": results}
+    if dossier:
+        out["selection"] = selection
+        out["dossier"] = dossier_report
     if lookup:
         _, questions_error = await lookup
         if questions_error:
@@ -997,6 +1124,117 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     elif plan_slug and not dry_run:
         out["annotation"] = {"annotated": 0, "reason": "no-running-iteration"}
     return out
+
+
+def _parse_ts(value) -> datetime | None:
+    """An ISO timestamp (``Z`` ok, naive = UTC) as an aware datetime, else None."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        at = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+
+def _dossier_parked(card: dict, ask: dict | None, *, now: datetime | None = None) -> tuple[str | None, str | None]:
+    """``(parked detail, note)`` for the dossier selection. Only a Need Human card with a
+    human-judged SweepBlock can be parked, and only while no ask_human was answered after the
+    block's own time and the block is under ``PARKED_RECHECK_HOURS`` old. An unreadable block
+    time keeps the card parked (it cannot be aged). An In Progress card carrying such a block
+    is not parked (as before) but is flagged in ``note`` so the review can see it."""
+    block = card.get("sweep_block")
+    detail = human_judged_block(block)
+    if not detail:
+        return None, None
+    if str(card.get("status") or "").strip().lower() != "need human":
+        return None, "in-progress-routed-human-block"
+    at = _parse_ts(str(block).split("|")[2])
+    if at is None:
+        return detail, None
+    answered = _parse_ts((ask or {}).get("latest_answered_at"))
+    if answered and answered > at:
+        return None, "answered-after-block"
+    if ((now or datetime.now(timezone.utc)) - at) >= timedelta(hours=PARKED_RECHECK_HOURS):
+        return None, "parked-recheck"
+    return detail, None
+
+
+async def _active_run(platform, page_id: str, exclude_run_id: str | None) -> dict | None:
+    """Any active work run on the card (not only the latest), leaving out the caller's own."""
+    own = _norm_id(exclude_run_id)
+    for run in await platform.card_runs(page_id, limit=20):
+        if run.get("status") in ACTIVE_RUN_STATUSES and not (own and _norm_id(run.get("id")) == own):
+            return run
+    return None
+
+
+_DOSSIER_FACT_KEYS = ("hours_since_last_run", "any_run_in_flight", "last_run_outcome",
+                      "last_run_agent_slug", "open_pr", "pr_merged", "all_prs_merged",
+                      "checks_failing", "merged_checks_failing", "unresolved_threads",
+                      "last_pr_activity_at", "github_available", "ask_human")
+
+
+async def _dossier_candidates(platform, *, limit: int,
+                              exclude_run_id: str | None) -> tuple[list[dict], dict]:
+    """Candidate summaries from the stale-card facts: one pass per status, paged, newest-idle
+    first as AP-MT ranks them, at most ``limit`` in total. Raises ``DossierUnavailable``."""
+    out: list[dict] = []
+    seen: set[str] = set()
+    report: dict = {"available": True, "passes": [], "truncated": False}
+    for status, min_idle in DOSSIER_PASSES:
+        offset = pages = 0
+        info: dict = {}
+        while True:
+            body = await platform.stale_facts(statuses=status, min_idle_hours=min_idle,
+                                              offset=offset, exclude_run_id=exclude_run_id)
+            info = body["stale"]
+            pages += 1
+            for entry in body["cards"]:
+                card = (entry or {}).get("card") or {}
+                key = _norm_id(card.get("page_id"))
+                if not key or key in seen:
+                    continue
+                if len(out) >= limit:
+                    report["truncated"] = True
+                    break
+                seen.add(key)
+                out.append(_dossier_summary(card, (entry or {}).get("facts") or {}, min_idle))
+            returned = int(info.get("returned") or len(body["cards"]))
+            if report["truncated"] or not info.get("has_more") or returned <= 0:
+                break
+            if pages >= DOSSIER_MAX_PAGES:
+                report["truncated"] = True
+                break
+            offset += returned
+        report["passes"].append({"status": status, "min_idle_hours": min_idle, "pages": pages,
+                                 "candidates": info.get("candidates"), "ranked": info.get("ranked"),
+                                 "skipped_in_flight": info.get("skipped_in_flight"),
+                                 "skipped_swept": info.get("skipped_swept")})
+    report["picked"] = len(out)
+    return out, report
+
+
+def _dossier_summary(card: dict, facts: dict, min_idle: float) -> dict:
+    """The sweep's per-card summary for a dossier candidate (same keys the gate summaries carry)."""
+    basis = card.get("idle_basis")
+    idle = card.get("idle_hours")
+    summary = {"page_id": card.get("page_id"), "title": card.get("title"),
+               "status": card.get("status"), "sweep_block": card.get("sweep_block"),
+               "last_swept_at": card.get("last_swept_at"), "idle_hours": idle,
+               "reason": f"idle {idle}h (basis {basis}, threshold {min_idle:g}h)"}
+    keys = {k: facts.get(k, card.get(k)) for k in _DOSSIER_FACT_KEYS}
+    keys.update({"idle_basis": basis, "last_swept_at": card.get("last_swept_at"),
+                 "sweep_block": card.get("sweep_block")})
+    summary["dossier_facts"] = keys
+    # A newer person comment or PR change means "stale" is false. For a Need Human card that is a
+    # trigger to act (a human may have answered); anything else is simply not idle.
+    if card.get("stale") is False and not (
+            str(card.get("status") or "").strip().lower() == "need human"
+            and basis in ("human_comment", "ask_human")):
+        summary["fresh_activity"] = card.get("stale_reason") or f"fresh activity ({basis})"
+    return summary
 
 
 async def _epic_managed(board: BoardClient, platform, card: dict, questions: dict, holds_cell: dict) -> str | None:

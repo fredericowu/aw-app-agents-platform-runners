@@ -38,7 +38,7 @@ def test_tool_is_registered_without_top_level_union(monkeypatch):
     assert set(tool.inputSchema["properties"]) == {
         "card_id", "run_id", "filter_stale", "filter_stale_count", "offset", "statuses",
         "min_idle_hours", "include_tool_stats", "include_github", "repo", "workflow",
-        "facts_only", "exclude_agents", "honor_stamp", "stamp_ttl_hours", "ci_since"}
+        "facts_only", "exclude_agents", "exclude_run_id", "honor_stamp", "stamp_ttl_hours", "ci_since"}
     assert "required" not in tool.inputSchema
     assert "oneOf" not in tool.inputSchema
     assert "anyOf" not in tool.inputSchema
@@ -177,3 +177,16 @@ def test_facts_only_facts_payload_passes_through(monkeypatch):
     out = _call(monkeypatch, lambda request: httpx.Response(200, json=facts),
                 {"filter_stale": True, "facts_only": True})
     assert _payload(out) == facts
+
+
+def test_exclude_run_id_is_forwarded_only_when_passed(monkeypatch):
+    seen = {}
+
+    def handler(request):
+        seen["params"] = dict(request.url.params)
+        return httpx.Response(200, json={"cards": []})
+
+    _call(monkeypatch, handler, {"filter_stale": True, "exclude_run_id": " run-self "})
+    assert seen["params"] == {"filter_stale": "true", "exclude_run_id": "run-self"}
+    _call(monkeypatch, handler, {"filter_stale": True, "exclude_run_id": "  "})
+    assert seen["params"] == {"filter_stale": "true"}
