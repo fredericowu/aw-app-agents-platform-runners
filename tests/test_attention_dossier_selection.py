@@ -20,7 +20,8 @@ def _iso(hours_ago: float) -> str:
 
 
 def _entry(pid, status="In Progress", *, sweep_block=None, ask=None, in_flight=False, stale=True,
-           basis="last_run", idle=3.0):
+           basis="last_run", idle=None):
+    idle = idle if idle is not None else (30.0 if status == "Need Human" else 3.0)
     return {"card": {"page_id": pid, "title": pid.upper(), "status": status, "sweep_block": sweep_block,
                      "last_swept_at": None, "idle_hours": idle, "idle_basis": basis, "stale": stale,
                      "stale_reason": None if stale else "fresh activity"},
@@ -95,7 +96,7 @@ def test_default_selection_is_the_gate_and_unknown_is_refused():
 def test_dossier_asks_two_passes_with_explicit_exclusions_and_own_run():
     plat = Platform({"running": [[_entry("a")]], "need_human": [[_entry("b", "Need Human")]]})
     out = _go(plat, dry_run=True, exclude_run_id="run-self")
-    assert [(c["statuses"], c["min_idle_hours"]) for c in plat.calls] == [("running", 2.0), ("need_human", 24.0)]
+    assert [(c["statuses"], c["min_idle_hours"]) for c in plat.calls] == [("running", 2.0), ("need_human", 0.0)]
     assert all(c["exclude_run_id"] == "run-self" for c in plat.calls)
     assert out["selection"] == "dossier" and out["reping"] is False and out["dossier"]["picked"] == 2
     assert {r["page_id"] for r in out["results"]} == {"a", "b"}
@@ -225,3 +226,39 @@ def test_work_loop_door_forwards_selection_and_run_id_and_refuses_page_id(monkey
     ctx.page_id = "p"
     result, _, _ = asyncio.run(wl._attention_dry_run_loop(ctx))
     assert "page_id is not supported" in result["error"]
+
+
+def test_skipped_fresh_rows_do_not_use_the_limit_and_need_human_keeps_a_reserve():
+    # Review finding 1: with limit=2 a fresh row leading the window must not starve the pass.
+    plat = Platform({"running": [[_entry("fresh", stale=False, basis="pr_activity"),
+                                  _entry("r1"), _entry("r2"), _entry("r3")]],
+                     "need_human": [[_entry("n1", "Need Human"), _entry("n2", "Need Human")]]})
+    out = _go(plat, dry_run=True, limit=2)
+    rows = {r["page_id"]: r for r in out["results"]}
+    assert rows["fresh"]["skipped"] == "fresh-activity"
+    assert {p for p, r in rows.items() if "would_dispatch" in r} == {"r1", "n1"}
+    assert out["dossier"]["truncated"] is True and out["dossier"]["picked"] == 2
+    one = _go(Platform({"running": [[_entry("fresh", stale=False, basis="pr_activity"), _entry("r1")]]}),
+              dry_run=True, limit=1)
+    assert {r["page_id"] for r in one["results"] if "would_dispatch" in r} == {"r1"}
+
+
+def test_lane_change_after_the_dossier_is_not_dispatched():
+    # Review finding 2: selected as In Progress, the board read says Done.
+    plat = Platform({"running": [[_entry("moved")]]})
+    out = _go(plat, Board({"moved": {"status": "Done"}}))
+    row = out["results"][0]
+    assert row["skipped"] == "status-changed" and row["detail"] == "Done" and plat.dispatched == []
+
+
+def test_need_human_is_asked_at_zero_and_recent_answer_is_kept_unanswered_young_is_dropped():
+    # Review finding 3: AP-MT counts a fresh answer as activity, so the query cannot use 24h.
+    plat = Platform({"need_human": [[
+        _entry("answered", "Need Human", basis="ask_human", idle=1.0),
+        _entry("comment", "Need Human", basis="human_comment", idle=0.5),
+        _entry("young", "Need Human", basis="last_run", idle=5.0),
+        _entry("old", "Need Human", basis="last_run", idle=30.0)]]})
+    out = _go(plat, dry_run=True)
+    assert plat.calls[1]["min_idle_hours"] == 0.0
+    assert {r["page_id"] for r in out["results"]} == {"answered", "comment", "old"}
+    assert out["dossier"]["passes"][1]["below_threshold"] == 1

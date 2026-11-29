@@ -92,7 +92,11 @@ SELECTION_GATE = "gate"
 SELECTION_DOSSIER = "dossier"
 ATTENTION_SELECTIONS = (SELECTION_GATE, SELECTION_DOSSIER)
 # (AP-MT status alias, min idle hours): In Progress idle 2h, Need Human idle 24h (decisions Q4).
-DOSSIER_PASSES = (("running", 2.0), ("need_human", 24.0))
+# (status, min_idle_hours asked of AP-MT, idle threshold the runner applies). A Need Human card is
+# asked for at 0h because AP-MT counts a fresh ask_human answer as activity and would drop it
+# below the threshold; the runner then keeps it when it is idle 24h or its newest activity is a
+# person's answer or comment.
+DOSSIER_PASSES = (("running", 2.0, 2.0), ("need_human", 0.0, 24.0))
 DOSSIER_PAGE_SIZE = 20          # AP-MT STALE_MAX_COUNT
 DOSSIER_MAX_PAGES = 5           # per status: bounds one tick to 100 cards per status
 DOSSIER_TIMEOUT_S = 100.0       # above AP-MT's 90s stale budget
@@ -1052,6 +1056,10 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                         return {**row, "skipped": "run-already-in-flight", "run_id": latest.get("id")}
                 card = {**summary, **(await asyncio.to_thread(board.card, page_id))}
                 row["title"] = card.get("title")
+                if dossier and (str(card.get("status") or "").strip().lower()
+                                != str(summary.get("status") or "").strip().lower()):
+                    # the lane moved since the dossier: its status-specific pick no longer holds
+                    return {**row, "skipped": "status-changed", "detail": card.get("status")}
                 questions, _err = await lookup
                 if dossier:
                     parked, note = _dossier_parked(card, (facts or {}).get("ask_human"))
@@ -1178,16 +1186,20 @@ _DOSSIER_FACT_KEYS = ("hours_since_last_run", "any_run_in_flight", "last_run_out
 
 async def _dossier_candidates(platform, *, limit: int,
                               exclude_run_id: str | None) -> tuple[list[dict], dict]:
-    """Candidate summaries from the stale-card facts: one pass per status, paged, newest-idle
-    first as AP-MT ranks them, at most ``limit`` in total. Raises ``DossierUnavailable``."""
-    out: list[dict] = []
+    """Candidate summaries from the stale-card facts: one pass per status, paged (bounded by
+    ``DOSSIER_MAX_PAGES``), in AP-MT's ranking. Rows that are only skipped (fresh activity) are
+    reported but never use the ``limit``; the dispatchable rows are capped at ``limit`` with
+    half of it reserved for the Need Human pass. Raises ``DossierUnavailable``."""
     seen: set[str] = set()
     report: dict = {"available": True, "passes": [], "truncated": False}
-    for status, min_idle in DOSSIER_PASSES:
-        offset = pages = 0
+    eligible: dict[str, list[dict]] = {}
+    fresh: list[dict] = []
+    for status, ask_idle, min_idle in DOSSIER_PASSES:
+        offset = pages = below = 0
         info: dict = {}
+        eligible[status] = []
         while True:
-            body = await platform.stale_facts(statuses=status, min_idle_hours=min_idle,
+            body = await platform.stale_facts(statuses=status, min_idle_hours=ask_idle,
                                               offset=offset, exclude_run_id=exclude_run_id)
             info = body["stale"]
             pages += 1
@@ -1196,13 +1208,14 @@ async def _dossier_candidates(platform, *, limit: int,
                 key = _norm_id(card.get("page_id"))
                 if not key or key in seen:
                     continue
-                if len(out) >= limit:
-                    report["truncated"] = True
-                    break
+                if _below_threshold(card, min_idle):
+                    below += 1
+                    continue
                 seen.add(key)
-                out.append(_dossier_summary(card, (entry or {}).get("facts") or {}, min_idle))
+                summary = _dossier_summary(card, (entry or {}).get("facts") or {}, min_idle)
+                (fresh if summary.get("fresh_activity") else eligible[status]).append(summary)
             returned = int(info.get("returned") or len(body["cards"]))
-            if report["truncated"] or not info.get("has_more") or returned <= 0:
+            if not info.get("has_more") or returned <= 0:
                 break
             if pages >= DOSSIER_MAX_PAGES:
                 report["truncated"] = True
@@ -1211,9 +1224,33 @@ async def _dossier_candidates(platform, *, limit: int,
         report["passes"].append({"status": status, "min_idle_hours": min_idle, "pages": pages,
                                  "candidates": info.get("candidates"), "ranked": info.get("ranked"),
                                  "skipped_in_flight": info.get("skipped_in_flight"),
-                                 "skipped_swept": info.get("skipped_swept")})
-    report["picked"] = len(out)
+                                 "skipped_swept": info.get("skipped_swept"),
+                                 "below_threshold": below})
+    reserve = limit // 2
+    first, second = eligible.get("running", []), eligible.get("need_human", [])
+    take_second = second[:reserve]
+    take_first = first[:limit - len(take_second)]
+    take_second = second[:limit - len(take_first)]
+    out = take_first + take_second
+    if len(first) + len(second) > len(out):
+        report["truncated"] = True
+    out += fresh  # reported as skipped rows, they never consume the limit
+    report["picked"] = len(take_first) + len(take_second)
+    report["fresh_activity"] = len(fresh)
     return out, report
+
+
+def _below_threshold(card: dict, min_idle: float) -> bool:
+    """A Need Human card asked for at 0h that is neither idle ``min_idle`` hours nor showing a
+    person's answer/comment as its newest activity is not due yet."""
+    if str(card.get("status") or "").strip().lower() != "need human":
+        return False
+    if card.get("idle_basis") in ("human_comment", "ask_human"):
+        return False
+    try:
+        return float(card.get("idle_hours") or 0.0) < min_idle
+    except (TypeError, ValueError):
+        return False
 
 
 def _dossier_summary(card: dict, facts: dict, min_idle: float) -> dict:
