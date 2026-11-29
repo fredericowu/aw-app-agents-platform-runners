@@ -1023,6 +1023,7 @@ async def _list_tools() -> list[Tool]:
                           "(default true here — this IS the keep-things-in-motion entry "
                           "point) passes through to the Need-Human re-ping branch.\n"
                           "- `ready`: thinly wraps the existing `run_ready_cards` sweep.\n"
+                          "- `planned`: Planned-intake selection report (which Planned cards would be pulled, which child to which agent, or the skip reason). ALWAYS a dry run; moves nothing.\n"
                           "- `plans`: a reserved enum value, not implemented yet — requesting "
                           "it comes back in `loops_skipped` as `\"plans: not implemented\"`, "
                           "never an error, so a caller can opt in early.\n\n"
@@ -1043,7 +1044,7 @@ async def _list_tools() -> list[Tool]:
              inputSchema={"type": "object",
                           "properties": {
                               "loops": {"type": "array", "items": {"type": "string"},
-                                       "description": "Which sections to run: deploy, attention, ready, plans. Default [\"deploy\",\"attention\"]. plans is reserved — not yet implemented."},
+                                       "description": "Which sections to run: deploy, attention, ready, planned, plans. Default [\"deploy\",\"attention\"]. plans is reserved — not yet implemented."},
                               "page_id": {"type": "string",
                                          "description": "Restrict every requested loop to this one card instead of scanning."},
                               "limit": {"type": "integer", "default": 10,
