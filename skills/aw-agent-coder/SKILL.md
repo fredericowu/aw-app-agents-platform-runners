@@ -243,6 +243,18 @@ verb/command should degrade with a clear "unsupported — update to vX.Y.Z"
 rather than an opaque error; if it doesn't, fix that alongside the new verb
 rather than filing it separately.
 
+## Attach every PR you open to your Target
+
+Right after `gh pr create`, call `attach_pr_to_target(slug=<your Target slug>,
+url=<the PR URL>)`. Your own run id is recorded with the PR, and that record
+is how the Dev Team review flow wakes THIS session when a reviewer posts a
+blocking finding. Without it the only fallback is the `aw-run` label or the
+`AW-Run-Id` trailer, and that fallback is refused for any repo the tenant has
+no prior Target history on (a deliberate guard, because run ids are public on
+public repos). A PR with no attach on a first-time repo gets its findings
+dropped with `no PR->coder link`, and nobody is woken. Attaching is
+idempotent, so calling it again is harmless.
+
 ## Tag the PR with its dispatching run's parent
 
 The runner's `prepare-commit-msg` hook now also stamps `AW-Parent-Run-Id`

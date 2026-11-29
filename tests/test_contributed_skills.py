@@ -157,3 +157,17 @@ def test_code_reviewer_skill_defines_out_of_repo_by_where_the_defect_lives():
     flat = " ".join(text.split())
     assert "decided by where the defect LIVES" in flat
     assert "is `diff_local`, even when its impact reaches other systems" in flat
+
+
+@pytest.mark.parametrize("slug", ["aw-agent-coder", "aw-agent-debugger"])
+def test_pr_opening_agents_are_told_to_attach_the_pr(declared, slug):
+    """A PR that was never attached to a Target cannot wake its author.
+
+    Without `attach_pr_to_target`, the review flow falls back to the aw-run
+    label / AW-Run-Id trailer, which the tenant-repo affinity guard refuses on
+    a repo the tenant has no Target history on. The review findings are then
+    dropped (`no PR->coder link`) and nobody is woken. Found on
+    fredericowu/aw-app-code-server#8 (card 4275bf3b).
+    """
+    text = (APP_DIR / declared[slug]).read_text()
+    assert "attach_pr_to_target" in text
