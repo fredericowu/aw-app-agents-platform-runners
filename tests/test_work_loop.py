@@ -493,3 +493,36 @@ def test_deploy_loop_contributes_no_work_orders_ever():
     result = _run(_ctx(board), ["deploy"])
     assert result["work_orders"] == []
     assert result["deploy"]["still_waiting"][0]["verdict"] == "invalid"
+
+
+# ── planned loop (KM1): selection only, always a dry run ─────────────────
+
+def test_planned_loop_is_known_and_always_dry_run(monkeypatch):
+    seen = {}
+
+    async def fake(board, platform, **kw):
+        seen.update(kw)
+        return {"dry_run": True, "results": []}
+
+    monkeypatch.setattr(wl.kanban_dispatch, "sweep_planned", fake)
+    result = _run(_ctx(FakeBoard(), dry_run=False, platform=object()), ["planned"])
+    assert seen == {"dry_run": True, "page_id": None}
+    assert "planned" in result and result["loops_skipped"] == []
+    assert result["actions_taken"] == []
+
+
+def test_planned_loop_passes_card_scope(monkeypatch):
+    seen = {}
+
+    async def fake(board, platform, **kw):
+        seen.update(kw)
+        return {"dry_run": True, "results": []}
+
+    monkeypatch.setattr(wl.kanban_dispatch, "sweep_planned", fake)
+    _run(_ctx(FakeBoard(), page_id="abc", platform=object()), ["planned"])
+    assert seen["page_id"] == "abc"
+
+
+def test_planned_loop_without_platform_reports_instead_of_guessing():
+    result = _run(_ctx(FakeBoard()), ["planned"])
+    assert "platform client" in result["planned"]["error"]

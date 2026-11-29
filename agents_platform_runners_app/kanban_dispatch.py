@@ -203,13 +203,23 @@ class BoardClient:
                 f"Could not read {DEFAULT_CODER_SETTING} in workspace {_this_workspace()!r}: {exc}"
             ) from exc
 
-    def ready_cards(self, status: str = "ready", limit: int = 50) -> list[dict]:
-        query = urllib.parse.urlencode({"status": status, "limit": limit})
+    def ready_cards(self, status: str = "ready", limit: int = 50,
+                    plan_slug: str | None = None) -> list[dict]:
+        params = {"status": status, "limit": limit}
+        if plan_slug:
+            params["plan_slug"] = plan_slug  # server-side: filter BEFORE the page limit
+        query = urllib.parse.urlencode(params)
         body = self._request("GET", f"{NOTION_PREFIX}/kanban/cards?{query}")
         if isinstance(body, dict) and body.get("ok") is False:
             raise BoardUnavailable(body.get("error") or "board refused the card query")
         cards = body.get("cards") if isinstance(body, dict) else body
         return cards if isinstance(cards, list) else []
+
+    def lane_counts(self) -> dict:
+        """``GET /kanban/lane-counts`` — pure read: ``{need_human, in_progress,
+        total, scanned, truncated}``."""
+        body = self._request("GET", f"{NOTION_PREFIX}/kanban/lane-counts")
+        return body if isinstance(body, dict) else {}
 
     def card(self, page_id: str, *, with_content: bool = True) -> dict:
         query = urllib.parse.urlencode({
@@ -491,6 +501,27 @@ class PlatformClient:
         except ValueError:
             log.warning("invalid card size response for %s", page_id, exc_info=True)
             return None
+        return body if isinstance(body, dict) else None
+
+    async def size_holds(self) -> dict:
+        """READ-ONLY hold list (``GET /api/card-size-holds``), unlike ``card_size``
+        which calls precheck and records a hold. ``{mode, holds: {normalized card id: hold}}``.
+        Raises on any failure: the dry run must say it could not read, not guess."""
+        resp = await self._c.get(f"{self._base}/api/card-size-holds")
+        if resp.status_code != 200:
+            raise RuntimeError(f"card size hold list failed (HTTP {resp.status_code})")
+        body = resp.json() or {}
+        holds = {_norm_id(h.get("card_id")): h for h in body.get("holds") or [] if h.get("card_id")}
+        return {"mode": body.get("mode"), "holds": holds}
+
+    async def plan(self, plan_slug: str) -> dict | None:
+        """The Plan row, or None when no such Plan exists (404)."""
+        resp = await self._c.get(f"{self._base}/api/plans/{plan_slug}")
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise RuntimeError(f"plan lookup failed for {plan_slug} (HTTP {resp.status_code})")
+        body = resp.json()
         return body if isinstance(body, dict) else None
 
     async def card_runs(self, page_id: str, *, limit: int) -> list[dict]:
@@ -1230,3 +1261,282 @@ async def report_qa_findings(board: BoardClient, platform: PlatformClient, *, so
 __all__ = ["BoardClient", "BoardUnavailable", "PlatformClient", "build_run_input",
            "dispatch_payload", "resume_payload", "board_base_url", "claim_card",
            "sweep_ready", "report_qa_findings", "RUN_ID_PROPERTY", "DEFAULT_TARGET_SLUG", "CLAIM_SIDE"]
+
+
+# ── Planned intake (Kanban Motion, slice KM1: selection and dry run only) ──
+
+PLANNED_DECISION_TAG = "decision"
+PLANNED_PLAN_MOTION_WORKFLOW = "plan-motion"
+PLANNED_WIP_THRESHOLD = 20
+PLANNED_MAX_PARENTS_PER_TICK = 1
+PLANNED_HARD_MAX_PARENTS = 3
+PLANNED_MAX_DISPATCHES_PER_TICK = 3
+PLANNED_TOKEN_BUDGET_24H = 100_000_000
+PLANNED_LIST_LIMIT = 100
+PLANNED_CONCURRENCY = 4
+_PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
+_OPEN_CHILD = ("backlog", "planned")
+_IN_MOTION_CHILD = ("in progress", "ready")
+_TERMINAL_CHILD = ("done", "archived", "auto-resolved", "self-closed", "not needed")
+
+
+class PlannedIntakeRefused(RuntimeError):
+    """sweep_planned was asked to write. KM1 is selection and dry run only."""
+
+
+def _status_key(card: dict) -> str:
+    return str(card.get("status") or "").strip().lower()
+
+
+def _created_key(card: dict) -> str:
+    return str(card.get("created_time") or "")
+
+
+def _planned_sort_key(card: dict) -> tuple:
+    rank = _PRIORITY_RANK.get(str(card.get("priority") or "").strip().lower(), 3)
+    return (rank, _created_key(card) or "~", str(card.get("title") or ""))
+
+
+def order_children(child_ids: list[str], by_id: dict[str, dict]) -> tuple[list[str], str]:
+    """Child ids in delivery order, and which rule produced it.
+
+    The ChildCards relation order is used only when it is verifiably consistent
+    with creation order (created_time never decreases along it); Notion gives no
+    ordering guarantee on a relation, and created_time has minute resolution, so
+    otherwise the sort is created_time, then relation position, then title."""
+    known = [c for c in child_ids if c in by_id]
+    stamps = [_created_key(by_id[c]) for c in known]
+    if all(a <= b for a, b in zip(stamps, stamps[1:])):
+        return known, "relation-order (consistent with created_time)"
+    pos = {c: i for i, c in enumerate(known)}
+    return (sorted(known, key=lambda c: (_created_key(by_id[c]), by_id[c].get("title") or "", pos[c])),
+            "created_time, then title (relation order disagreed)")
+
+
+async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
+                        dry_run: bool = True, plan_slug: str | None = None,
+                        page_id: str | None = None,
+                        limit: int = PLANNED_LIST_LIMIT,
+                        wip_threshold: int = PLANNED_WIP_THRESHOLD,
+                        max_parents: int = PLANNED_MAX_PARENTS_PER_TICK,
+                        max_dispatches: int = PLANNED_MAX_DISPATCHES_PER_TICK,
+                        token_budget_24h: int = PLANNED_TOKEN_BUDGET_24H) -> dict:
+    """Which Planned cards would intake pull, and which child of each would be dispatched.
+
+    KM1 is read-only: no card move, no stamp, no comment, no dispatch, no hold written.
+    ``dry_run=False`` is refused. One row per Planned card: ``would-pull`` (with the
+    child and agent it would dispatch, or ``no-dispatch`` and why) or ``skipped`` with a
+    named reason. ``this_tick`` marks the rows the caps would let through right now.
+    """
+    if not dry_run:
+        raise PlannedIntakeRefused(
+            "sweep_planned is selection and dry run only in this version (KM1); "
+            "live intake ships in a later slice")
+    max_parents = max(1, min(int(max_parents), PLANNED_HARD_MAX_PARENTS))
+    # 1. WIP brake: lane counts first, once, before anything else is read.
+    wip: dict = {"threshold": wip_threshold}
+    try:
+        counts = await asyncio.to_thread(board.lane_counts)
+        total = int(counts.get("total", int(counts.get("need_human", 0)) + int(counts.get("in_progress", 0))))
+        wip.update(need_human=counts.get("need_human"), in_progress=counts.get("in_progress"),
+                   total=total, truncated=bool(counts.get("truncated")))
+        if wip["truncated"]:
+            wip.update(blocked=True, reason="lane count truncated: fails closed")
+        else:
+            wip["blocked"] = total > wip_threshold
+            if wip["blocked"]:
+                wip["reason"] = f"Need Human + In Progress = {total} > {wip_threshold}"
+    except Exception as exc:  # fail closed: an unreadable count never opens the brake
+        wip.update(blocked=True, reason=f"lane counts unreadable: {str(exc)[:200]}")
+
+    caps = {"max_parents_per_tick": max_parents, "hard_max_parents": PLANNED_HARD_MAX_PARENTS,
+            "max_dispatches_per_tick": max_dispatches, "one_child_in_flight_per_parent": True,
+            "token_budget_24h": token_budget_24h,
+            "token_budget_check": "not evaluated in KM1 (needs the live iteration ledger)"}
+    out: dict = {"dry_run": True, "plan_slug": plan_slug, "wip": wip, "caps": caps}
+
+    planned = await asyncio.to_thread(board.ready_cards, "planned", limit, plan_slug or None)
+    out["scanned"] = len(planned)
+    out["list_truncated"] = len(planned) >= limit
+    if page_id:  # card scope: evaluate only this card (parent-is-planned still sees the full list)
+        planned_ids_all = {c.get("page_id") for c in planned}
+        out["page_id"] = page_id
+        planned_scope = [c for c in planned if _norm_id(c.get("page_id")) == _norm_id(page_id)]
+    else:
+        planned_ids_all, planned_scope = None, planned
+    planned = planned_scope
+    planned = sorted(planned, key=_planned_sort_key)
+    planned_ids = planned_ids_all if planned_ids_all is not None else {c.get("page_id") for c in planned}
+
+    warnings: list[str] = []
+
+    async def _safe(coro, what: str, default):
+        try:
+            return await coro
+        except Exception as exc:
+            warnings.append(f"{what}: {str(exc)[:200]}")
+            return default
+
+    incomplete: list[str] = []
+    questions = await _safe(platform.pending_questions(), "pending ask_human questions unreadable", None)
+    if questions is None:
+        questions = {}
+        incomplete.append("pending ask_human questions")
+    holds_info = await _safe(platform.size_holds(), "size hold list unreadable", None)
+    if holds_info is None:
+        holds_info = {"mode": None, "holds": {}}
+        incomplete.append("size hold list")
+    holds, hold_mode = holds_info["holds"], holds_info.get("mode")
+    out["size_hold_mode"] = hold_mode
+    plan_cache: dict[str, dict | None] = {}
+    try:
+        default_coder = await asyncio.to_thread(board.default_coder)
+    except Exception as exc:
+        default_coder = None
+        warnings.append(f"default coder unreadable: {str(exc)[:200]}")
+
+    def _held(page_id: str) -> dict | None:
+        h = holds.get(_norm_id(page_id))
+        return h if h and hold_mode == "enforce" else None
+
+    sem = asyncio.Semaphore(PLANNED_CONCURRENCY)
+
+    async def _evaluate(card: dict) -> dict:
+        page_id = card.get("page_id") or ""
+        row = {"page_id": page_id, "title": card.get("title"), "priority": card.get("priority"),
+               "created_time": card.get("created_time"), "plan_slug": card.get("plan_slug")}
+        async with sem:
+            try:
+                tags = _card_tags(card)
+                if PLANNED_DECISION_TAG in tags:
+                    return {**row, "skipped": "decision-tag"}
+                if QA_FINDINGS_TAG in tags:
+                    return {**row, "skipped": "qa-findings-card"}
+                if card.get("parent_card") and card["parent_card"] in planned_ids:
+                    return {**row, "skipped": "parent-is-planned", "detail": card["parent_card"]}
+                slug = card.get("plan_slug")
+                if slug:
+                    if slug not in plan_cache:
+                        plan_cache[slug] = await platform.plan(slug)
+                    p = plan_cache[slug]
+                    if (p and p.get("status") == "active"
+                            and p.get("follow_up_workflow_slug") == PLANNED_PLAN_MOTION_WORKFLOW):
+                        return {**row, "skipped": "plan-pulls-its-own-cards", "detail": slug}
+                q = questions.get(_norm_id(page_id))
+                if q:
+                    return {**row, "skipped": "pending-ask-human",
+                            "detail": f"{q.get('id')} by {q.get('agent_slug')}"}
+                props = await asyncio.to_thread(board.properties, page_id, ["SweepBlock"])
+                parked = human_judged_block(props.get("SweepBlock"))
+                if parked:
+                    return {**row, "skipped": "human-judged-block", "detail": parked[:200]}
+                if _held(page_id):
+                    return {**row, "skipped": "size-hold", "reasons": _held(page_id).get("reasons")}
+                return {**row, "decision": "would-pull", "child_ids": list(card.get("child_cards") or [])}
+            except Exception as exc:
+                return {**row, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+    rows = list(await asyncio.gather(*(_evaluate(c) for c in planned)))
+
+    async def _child_plan(row: dict) -> None:
+        ids = row.pop("child_ids", [])
+        row["children"] = len(ids)
+        if not ids:
+            row.update(dispatch=None, no_dispatch="no children: pulled, the Project Manager routes it")
+            return
+        async with sem:
+            kids = await asyncio.gather(
+                *(asyncio.to_thread(board.card, i, with_content=False) for i in ids),
+                return_exceptions=True)
+        by_id = {}
+        for i, k in zip(ids, kids):
+            if isinstance(k, dict):
+                by_id[i] = {**k, "page_id": k.get("page_id") or i}
+            else:
+                warnings.append(f"child {i} unreadable: {str(k)[:120]}")
+        if len(by_id) < len(ids):
+            row.update(dispatch=None, no_dispatch="a child could not be read: no dispatch picked (fails closed)")
+            return
+        order, rule = order_children(ids, by_id)
+        row["child_order_rule"] = rule
+        row["child_status"] = {s: sum(1 for i in order if _status_key(by_id[i]) == s)
+                               for s in sorted({_status_key(by_id[i]) for i in order})}
+        if all(_status_key(by_id[i]) in _TERMINAL_CHILD for i in order):
+            row.update(dispatch=None, no_dispatch="all children terminal: pulled, the Project Manager closes it")
+            return
+        # one child in flight per parent; a child parked on a human does not count
+        for i in order:
+            c = by_id[i]
+            if _status_key(c) in _IN_MOTION_CHILD:
+                props = await asyncio.to_thread(board.properties, i, ["SweepBlock"])
+                if not human_judged_block(props.get("SweepBlock")):
+                    row.update(dispatch=None, no_dispatch=f"child in flight: {c.get('title')}",
+                               in_flight_child=i)
+                    return
+        for i in order:
+            c = by_id[i]
+            if _status_key(c) not in _OPEN_CHILD:
+                continue
+            if PLANNED_DECISION_TAG in _card_tags(c):
+                continue
+            if _held(i):
+                continue
+            latest = await platform.latest_run(i)
+            if latest and latest.get("status") in ACTIVE_RUN_STATUSES:
+                row.update(dispatch=None, no_dispatch=f"child has a run in flight: {c.get('title')}",
+                           in_flight_child=i)
+                return
+            agent = (c.get("agent_slug") or "").strip() or default_coder
+            row["dispatch"] = {"page_id": i, "title": c.get("title"), "status": c.get("status"),
+                               "agent_slug": agent,
+                               "agent_source": "AgentSlug" if (c.get("agent_slug") or "").strip() else "default coder"}
+            return
+        row.update(dispatch=None, no_dispatch="no open child is dispatchable (decision tag, size hold or none open)")
+
+    if incomplete:  # eligibility is unknown, so no recommendation: never a false "pull"
+        for r in rows:
+            if r.get("decision") == "would-pull":
+                r.pop("child_ids", None)
+                r.update(decision="withheld",
+                         withheld="eligibility data incomplete: " + ", ".join(incomplete))
+    pulled = [r for r in rows if r.get("decision") == "would-pull"]
+
+    async def _child_plan_safe(r: dict) -> None:
+        try:
+            await _child_plan(r)
+        except Exception as exc:  # one failed lookup withholds that row only
+            r.pop("child_ids", None)
+            r.update(dispatch=None, error=f"child lookup failed: {type(exc).__name__}: {str(exc)[:200]}",
+                     no_dispatch="child lookup failed: no dispatch recommended")
+
+    await asyncio.gather(*(_child_plan_safe(r) for r in pulled))
+
+    pulls = dispatches = 0
+    for r in rows:
+        if r.get("decision") != "would-pull":
+            continue
+        if r.get("error"):
+            r["this_tick"] = False
+            continue
+        if wip["blocked"]:
+            r["this_tick"] = False
+            r["held_back"] = f"WIP brake: {wip.get('reason')}"
+        elif pulls >= max_parents:
+            r["this_tick"] = False
+            r["held_back"] = "parent cap for this tick"
+        else:
+            pulls += 1
+            r["this_tick"] = True
+            if r.get("dispatch"):
+                if dispatches >= max_dispatches:
+                    r["held_back"] = "dispatch cap for this tick"
+                else:
+                    dispatches += 1
+    out["results"] = rows
+    out["tick"] = {"would_pull": pulls, "would_dispatch": dispatches,
+                   "eligible": len(pulled), "skipped": sum(1 for r in rows if r.get("skipped")),
+                   "withheld": sum(1 for r in rows if r.get("decision") == "withheld"),
+                   "errors": sum(1 for r in rows if r.get("error"))}
+    if warnings:
+        out["warnings"] = warnings
+    return out

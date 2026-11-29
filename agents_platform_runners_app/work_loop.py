@@ -353,10 +353,22 @@ async def _ready_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dict], list[dic
     return result, [], actions
 
 
+async def _planned_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dict], list[dict]]":
+    """Thin wrap of ``sweep_planned``. ALWAYS a dry run, whatever ``ctx.dry_run``
+    says: live Planned intake is not built yet (KM1), so this door only reports."""
+    if ctx.platform is None:
+        return ({"error": "planned loop requires a platform client — not wired by this caller"},
+                [], [])
+    result = await kanban_dispatch.sweep_planned(
+        ctx.board, ctx.platform, dry_run=True, page_id=ctx.page_id)
+    return result, [], []
+
+
 LOOP_FUNCS: "dict[str, Callable[[WorkLoopContext], Awaitable[tuple[dict, list[dict], list[dict]]]]]" = {
     "deploy": _deploy_loop,
     "attention": _attention_loop,
     "ready": _ready_loop,
+    "planned": _planned_loop,
 }
 
 

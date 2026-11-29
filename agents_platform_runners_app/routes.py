@@ -213,6 +213,34 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         except kanban_dispatch.CoderDispatchError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    @app.post("/kanban/sweep-planned", dependencies=[Depends(require_execute_secret)])
+    async def sweep_planned(data: dict = Body(default_factory=dict)) -> dict:
+        """Which Planned cards intake would pull (KM1: selection and dry run
+        only). ``dry_run`` defaults to true; false is refused with 409."""
+        token = cfg.get("agents_platform_token")
+        workspace = kanban_dispatch._this_workspace()
+        if not token:
+            raise HTTPException(503, f"Agents Platform dispatcher unavailable in workspace {workspace!r}")
+        if data.get("dry_run", True) is not True:
+            raise HTTPException(409, "sweep-planned is dry run only in this version (KM1)")
+        plan_slug = data.get("plan_slug")
+        if plan_slug is not None and not (
+                isinstance(plan_slug, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", plan_slug)):
+            raise HTTPException(422, "plan_slug must be a plan slug")
+        board = kanban_dispatch.BoardClient(
+            base_url=kanban_dispatch.board_base_url(prefer_loopback=True))
+        try:
+            async with httpx.AsyncClient(
+                    timeout=30, headers={"Authorization": f"Bearer {token}"}) as client:
+                result = await kanban_dispatch.sweep_planned(
+                    board, kanban_dispatch.PlatformClient(client, platform_base_mod.resolve(cfg)),
+                    dry_run=True, plan_slug=plan_slug)
+        except kanban_dispatch.BoardUnavailable as exc:
+            raise HTTPException(502, f"board unavailable: {exc}") from exc
+        except kanban_dispatch.PlannedIntakeRefused as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"ok": True, **result}
+
     @app.get("/status")
     async def status() -> dict:
         return {
