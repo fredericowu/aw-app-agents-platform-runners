@@ -1,5 +1,5 @@
-"""sweep_planned (KM1): selection and dry run only. Every skip reason, the
-special shapes, the WIP brake and the caps."""
+"""sweep_planned dry run (KM1 selection, KM2 continuation + budget report): every skip
+reason, the special shapes, the WIP brake and the caps. Live intake: test_sweep_planned_live.py."""
 import asyncio
 
 import pytest
@@ -15,8 +15,9 @@ def card(pid, title=None, *, priority="High", created="2026-11-20T10:00:00.000Z"
 
 
 class Board:
-    def __init__(self, planned, others=None, lanes=None, sweep_blocks=None):
+    def __init__(self, planned, others=None, lanes=None, sweep_blocks=None, in_progress=None):
         self.planned = planned
+        self.in_progress = in_progress or []
         self.cards = {c["page_id"]: c for c in planned + (others or [])}
         self.lanes = lanes if lanes is not None else {"need_human": 2, "in_progress": 2, "total": 4,
                                                       "truncated": False}
@@ -29,6 +30,8 @@ class Board:
         return self.lanes
 
     def ready_cards(self, status, limit, plan_slug=None):
+        if status == "running":
+            return self.in_progress
         assert status == "planned"
         self.asked_plan_slug = plan_slug
         return [c for c in self.planned if not plan_slug or c.get("plan_slug") == plan_slug]
@@ -80,9 +83,11 @@ def row(res, pid):
     return next(r for r in res["results"] if r["page_id"] == pid)
 
 
-def test_live_run_is_refused():
+def test_live_run_without_an_iteration_plan_is_refused_before_anything_is_read():
+    b = Board([card("A")])
     with pytest.raises(kd.PlannedIntakeRefused):
-        run(Board([]), Platform(), dry_run=False)
+        run(b, Platform(), dry_run=False)
+    assert b.writes == []
 
 
 @pytest.mark.parametrize("cardkw,reason", [
