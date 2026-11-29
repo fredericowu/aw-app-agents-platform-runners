@@ -33,6 +33,7 @@ container it isn't even importable.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import hashlib
 import http.client
@@ -55,6 +56,8 @@ log = logging.getLogger("aw_apps.agents_platform_runners.kanban")
 
 RUNNERS_PREFIX = "/api/apps/agents-platform-runners"
 DEFAULT_CODER_SETTING = "default_agent_coder"
+# Workspace setting: live Kanban Motion intake runs here, so attention leaves intake-managed epics alone.
+PLANNED_INTAKE_LIVE_SETTING = "planned_intake_live"
 NOTION_PREFIX = "/api/apps/notion"
 API_URL_VAR = "AW_WORKSPACE_API_URL"
 API_KEY_VAR = "AW_WORKSPACE_API_KEY"
@@ -549,42 +552,6 @@ class PlatformClient:
         rows = (ledger.json() or {}).get("rows") or []
         return running["id"], [r["card"] for r in rows if r.get("gate_candidate")]
 
-    async def recent_iterations(self, plan_slug: str, since: datetime) -> tuple[list[dict], bool]:
-        """The plan's iterations that started at or after ``since``, newest first, and whether
-        the list may be cut short (a full page whose oldest row is still inside the window)."""
-        page = 100
-        resp = await self._c.get(f"{self._base}/api/plans/{plan_slug}/iterations", params={"limit": page})
-        if resp.status_code != 200:
-            raise RuntimeError(f"plan iterations lookup failed (HTTP {resp.status_code})")
-        rows = resp.json() or []
-
-        def _started(it: dict) -> datetime | None:
-            raw = str(it.get("started_at") or "").replace("Z", "+00:00")
-            try:
-                dt = datetime.fromisoformat(raw)
-            except ValueError:
-                return None
-            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-        kept = []
-        for it in rows:
-            st = _started(it)
-            if st is None:
-                raise RuntimeError(f"iteration {it.get('id')} has no readable started_at")
-            if st >= since:
-                kept.append(it)
-        return kept, len(rows) >= page and len(kept) == len(rows)
-
-    async def iteration_ledger_rows(self, plan_slug: str, iteration_id: str) -> list[dict]:
-        """The iteration's ledger rows (``card``, ``runs``, ``manager``...). An iteration with no
-        workflow run has no ledger (409) and no rows."""
-        resp = await self._c.get(f"{self._base}/api/plans/{plan_slug}/iterations/{iteration_id}/ledger")
-        if resp.status_code == 409:
-            return []
-        if resp.status_code != 200:
-            raise RuntimeError(f"iteration ledger lookup failed (HTTP {resp.status_code})")
-        return (resp.json() or {}).get("rows") or []
-
     async def pending_questions(self) -> dict[str, dict]:
         """Pending ask_human questions keyed by dashless notion_task_id (newest wins)."""
         resp = await self._c.get(f"{self._base}/api/human-questions",
@@ -822,7 +789,18 @@ ATTENTION_PROVISIONAL_AFTER_S = 20.0
 ATTENTION_QUESTIONS_TIMEOUT_S = 8.0
 PENDING_QUESTIONS_LIMIT = 500
 
-_DRIVER_BRIEF = (
+_DRIVER_BRIEF_EPIC = (
+    "An epic (the card has ChildCards) is its children: dispatch every open Backlog or Ready "
+    "child, and close the parent only once every child is Done, Self-closed or Archived."
+)
+_DRIVER_BRIEF_EPIC_INTAKE = (
+    "An epic (the card has ChildCards) is advanced by Kanban Motion intake, which dispatches its "
+    "children one at a time, oldest first: do not dispatch its Backlog or Ready children yourself. "
+    "Your part is to close the parent once every child is Done, Self-closed or Archived, and to "
+    "unblock a child that needs a decision."
+)
+
+_DRIVER_BRIEF_TEMPLATE = (
     "You are the Project Manager driving this card. Nothing else will pick it up. "
     "Your contract is the aw-agent-project-manager skill; follow it.\n"
     "1. Blocker handling starts with qa_search on the blocker in the card's own words (retry "
@@ -835,10 +813,7 @@ _DRIVER_BRIEF = (
     "build, debugger failure, qa verify), always passing this card's page_id. If that agent "
     "cannot unblock it, try the next. Do not do their work yourself; do not stack a run on a "
     "card with one in flight.\n"
-    "3. An epic (the card has ChildCards) is advanced by Kanban Motion intake, which dispatches its "
-    "children one at a time, oldest first: do not dispatch its Backlog or Ready children yourself. "
-    "Your part is to close the parent once every child is Done, Self-closed or Archived, and to "
-    "unblock a child that needs a decision.\n"
+    "3. {epic}\n"
     "4. Add every blocker answer that was not already in Q&A with qa_propose_create, tagged "
     "unblocking.\n"
     "5. Never move a card to Planned, and never move a Need Human card while it waits. A human "
@@ -849,6 +824,10 @@ _DRIVER_BRIEF = (
     "6. End the turn with exactly one of: a dispatch/resume, a pending ask_human, or "
     "mark_flow_done (Done needs a real qa_run_id or a justified qa_not_needed)."
 )
+
+
+_DRIVER_BRIEF = _DRIVER_BRIEF_TEMPLATE.replace("{epic}", _DRIVER_BRIEF_EPIC)
+_DRIVER_BRIEF_INTAKE = _DRIVER_BRIEF_TEMPLATE.replace("{epic}", _DRIVER_BRIEF_EPIC_INTAKE)
 
 
 def human_judged_block(sweep_block: str | None) -> str | None:
@@ -865,7 +844,7 @@ def human_judged_block(sweep_block: str | None) -> str | None:
     return None
 
 
-def build_driver_input(card: dict, summary: dict | None = None) -> str:
+def build_driver_input(card: dict, summary: dict | None = None, *, intake_live: bool = False) -> str:
     """The per-card prompt for the attention driver: the standing brief, why
     the board flagged the card, then the card itself (same body/comments
     layout every other dispatch uses)."""
@@ -873,7 +852,8 @@ def build_driver_input(card: dict, summary: dict | None = None) -> str:
                if summary and summary.get(k) not in (None, "", [])}
     why = ("Why the board flagged it: " + json.dumps(flagged, default=str)
            if flagged else "")
-    return "\n\n".join(p for p in (_DRIVER_BRIEF, why, build_run_input(card)) if p)
+    brief = _DRIVER_BRIEF_INTAKE if intake_live else _DRIVER_BRIEF
+    return "\n\n".join(p for p in (brief, why, build_run_input(card)) if p)
 
 
 async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
@@ -881,6 +861,7 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                           agent_slug: str = ATTENTION_DRIVER_AGENT,
                           dry_run: bool = False,
                           plan_slug: str | None = None,
+                          intake_live: bool = False,
                           default_target_slug: str = DEFAULT_TARGET_SLUG) -> dict:
     """Fire one driver prompt per card the board says needs attention.
 
@@ -895,6 +876,11 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     With ``plan_slug`` the pass also writes the plan's running iteration's ledger annotations
     (action + why) for every gate candidate, so the iteration can close ``done``; a failure to
     annotate is reported under ``annotation`` and never fails the dispatches.
+
+    ``intake_live`` says live Kanban Motion intake runs in this workspace (the workspace
+    setting ``planned_intake_live``). Only then does attention leave an intake-managed epic
+    alone and tell the Project Manager not to dispatch its children; otherwise nothing would
+    dispatch them.
     """
     started = asyncio.get_running_loop().time()  # the route's 24s clock starts with this task
     annotator = await _open_annotator(platform, plan_slug) if plan_slug and not dry_run else None
@@ -936,12 +922,14 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                     return {**row, "skipped": "parked-on-human", "detail": parked}
                 if QA_FINDINGS_TAG in _card_tags(card):
                     return {**row, "skipped": "qa-findings-card"}
-                managed = await _epic_managed(board, platform, card, questions, holds_cell)
+                managed = (await _epic_managed(board, platform, card, questions, holds_cell)
+                           if intake_live else None)
                 if managed:
                     return {**row, "skipped": "epic-managed-by-intake", "detail": managed}
                 path, payload = dispatch_payload(
                     {**card, "agent_slug": agent_slug, "workflow_slug": ""},
-                    build_driver_input(card, summary), default_target_slug=default_target_slug)
+                    build_driver_input(card, summary, intake_live=intake_live),
+                    default_target_slug=default_target_slug)
                 if dry_run:
                     return {**row, "would_dispatch": path, "target_slug": payload["target_slug"]}
                 held = await size_hold(platform, page_id)
@@ -1350,8 +1338,8 @@ PLANNED_LIST_LIMIT = 100
 PLANNED_CONCURRENCY = 4
 # Same default the single-card execute route uses for a card with no TargetSlug.
 PLANNED_DEFAULT_TARGET = "kanban-tasks"
-# The iteration-ledger annotation actions intake writes. The 24h budget is the sum of
-# TotalTokens over the cards annotated with INTAKE_DISPATCHED in the last 24h of iterations.
+# The iteration-ledger annotation actions intake writes (for people; the 24h budget reads
+# intake's own dispatch journal, not these).
 INTAKE_DISPATCHED = "intake-dispatched"
 INTAKE_PULLED = "intake-pulled"
 _PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -1493,35 +1481,72 @@ def _as_tokens(value) -> int:
         return 0
 
 
-async def intake_spend(board: BoardClient, platform, plan_slug: str, *, now: datetime | None = None) -> dict:
-    """Tokens spent by cards intake dispatched in the last 24h, read from the Plan's iteration
-    ledgers: every ledger row annotated ``intake-dispatched*`` in an iteration that started in
-    the window, summed over that card's TotalTokens. TotalTokens is the card's lifetime total,
-    so this over-counts a card that had spend before intake touched it: the safe direction.
-    Raises on anything it cannot read, and the caller fails closed."""
+def _intake_state_dir() -> Path:
+    home = os.environ.get("AW_WORKSPACE_HOME") or os.path.join(CONTAINER_DIR, ".aw-workspace")
+    return Path(home) / "data" / "agents-platform-runners"
+
+
+@contextlib.contextmanager
+def intake_tick_lock():
+    """One live intake tick at a time across every worker process of this workspace (an
+    ``flock`` on a state file, so a second process or request is refused, not queued)."""
+    d = _intake_state_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with (d / "planned-intake.lock").open("a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise PlannedIntakeRefused("another live intake tick is already running") from None
+        yield
+
+
+def _journal_path() -> Path:
+    return _intake_state_dir() / "planned-intake-dispatches.jsonl"
+
+
+def intake_journal_read(since: datetime) -> dict[str, str]:
+    """child page id -> ISO time of its latest intake dispatch at or after ``since``. Raises on
+    a line it cannot read: the budget then fails closed."""
+    path = _journal_path()
+    if not path.exists():
+        return {}
+    out: dict[str, str] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        at = datetime.fromisoformat(str(rec["at"]).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        if at >= since:
+            out[str(rec["child"])] = str(rec["at"])
+    return out
+
+
+def intake_journal_add(child: str, parent: str, now: datetime) -> None:
+    """Record an intake dispatch durably BEFORE it is launched (the 24h budget reads this, not
+    the iteration ledger: AP-MT shows no ledger row for a card that was not a gate candidate)."""
+    path = _journal_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rec = json.dumps({"child": child, "parent": parent, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(rec + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+async def intake_spend(board: BoardClient, *, now: datetime | None = None) -> dict:
+    """Tokens spent by cards intake dispatched in the last 24h: the journal's children summed
+    over their TotalTokens. TotalTokens is the card's lifetime total, so this over-counts a card
+    that had spend before intake touched it: the safe direction. Raises on anything it cannot
+    read, and the caller fails closed."""
     now = now or datetime.now(timezone.utc)
-    since = now - timedelta(hours=PLANNED_BUDGET_WINDOW_H)
-    iterations, truncated = await platform.recent_iterations(plan_slug, since)
-    if truncated:
-        raise RuntimeError("iteration list truncated inside the 24h window")
-    sem = asyncio.Semaphore(PLANNED_CONCURRENCY)
-
-    async def _rows(it: dict) -> list[dict]:
-        async with sem:
-            return await platform.iteration_ledger_rows(plan_slug, it["id"])
-
-    ledgers = await asyncio.gather(*(_rows(it) for it in iterations if it.get("run_id")))
-    cards: dict[str, str] = {}
-    for rows in ledgers:
-        for r in rows:
-            m = r.get("manager") or {}
-            if str(m.get("action") or "").startswith(INTAKE_DISPATCHED) and r.get("card"):
-                cards[r["card"]] = m["action"]
+    cards = intake_journal_read(now - timedelta(hours=PLANNED_BUDGET_WINDOW_H))
     total = 0
     for pid in cards:
         props = await asyncio.to_thread(board.properties, pid, ["TotalTokens"])
         total += _as_tokens(props.get("TotalTokens"))
-    return {"tokens": total, "cards": len(cards), "iterations": len(iterations)}
+    return {"tokens": total, "cards": len(cards)}
 
 
 async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
@@ -1545,7 +1570,7 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
     Project Manager) advances those. ``this_tick`` marks the rows the caps let through now.
 
     ``dry_run=False`` writes, and only inside a running iteration of ``iteration_plan_slug``
-    (it needs the iteration for the ledger that the token budget is read from); otherwise
+    (the iteration hosts the tick and its ledger annotations); otherwise
     it raises PlannedIntakeRefused before touching anything. Order of a live tick: lane
     counts read once (WIP brake), 24h budget read, continuation dispatches, then pulls. A
     pulled parent moves to In Progress, gets PlanSlug stamped only if it was empty and one
@@ -1586,19 +1611,16 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
     except Exception as exc:  # fail closed: an unreadable count never opens the brake
         wip.update(blocked=True, reason=f"lane counts unreadable: {str(exc)[:200]}")
 
-    # 2. 24h token budget, from the iteration ledger.
+    # 2. 24h token budget, from intake's own dispatch journal.
     budget: dict = {"limit": token_budget_24h, "window_hours": PLANNED_BUDGET_WINDOW_H}
-    if not iteration_plan_slug:
-        budget.update(blocked=False, checked=False, note="not evaluated: no iteration_plan_slug")
-    else:
-        try:
-            spent = await intake_spend(board, platform, iteration_plan_slug, now=now)
-            budget.update(spent, checked=True, blocked=spent["tokens"] >= token_budget_24h)
-            if budget["blocked"]:
-                budget["reason"] = f"{spent['tokens']} tokens in the last 24h >= budget {token_budget_24h}"
-        except Exception as exc:  # fail closed: an unreadable ledger never opens the budget
-            budget.update(blocked=True, checked=False,
-                          reason=f"budget unreadable: {type(exc).__name__}: {str(exc)[:200]}")
+    try:
+        spent = await intake_spend(board, now=now)
+        budget.update(spent, checked=True, blocked=spent["tokens"] >= token_budget_24h)
+        if budget["blocked"]:
+            budget["reason"] = f"{spent['tokens']} tokens in the last 24h >= budget {token_budget_24h}"
+    except Exception as exc:  # fail closed: an unreadable journal never opens the budget
+        budget.update(blocked=True, checked=False,
+                      reason=f"budget unreadable: {type(exc).__name__}: {str(exc)[:200]}")
 
     caps = {"max_parents_per_tick": max_parents, "hard_max_parents": PLANNED_HARD_MAX_PARENTS,
             "max_dispatches_per_tick": max_dispatches, "one_child_in_flight_per_parent": True,
@@ -1758,19 +1780,18 @@ async def _execute_intake(board: BoardClient, platform, *, rows: list[dict], slu
                           read_coder_setting: Callable[[], object] | None,
                           warnings: list[str], out: dict) -> None:
     """The writes of one live tick, sequential on purpose (the dispatch claim and the
-    manifest fence are per card, and the ledger check below needs the previous result).
+    manifest fence are per card).
 
-    Stops all further writes for the tick when the ledger cannot show intake's own
-    dispatch: without that the 24h budget would be blind, and spending past an unmeasurable
-    budget is worse than doing one dispatch per tick."""
+    Each dispatch is journaled before it is launched; if the journal cannot be written the
+    dispatch does not happen and the tick stops writing: spending past an unmeasurable
+    budget is worse than doing nothing."""
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
-    ledger_checked = False
     for r in rows:
         ex: dict = {}
         r["executed"] = ex
         try:
-            if out.get("ledger_blind"):
-                ex["skipped"] = "ledger-blind: no more writes this tick"
+            if out.get("journal_blind"):
+                ex["skipped"] = "journal-blind: no more writes this tick"
                 continue
             dispatch = r.get("dispatch")
             note = (f"dispatching child {dispatch.get('title')!r} to {dispatch.get('agent_slug')}"
@@ -1799,6 +1820,15 @@ async def _execute_intake(board: BoardClient, platform, *, rows: list[dict], slu
                 annotations.append({"card": r["page_id"], "action": INTAKE_PULLED,
                                     "why": f"pulled from Planned by intake; {note}"[:500]})
             if dispatch:
+                try:
+                    intake_journal_add(dispatch["page_id"], r["page_id"], now)
+                except Exception as exc:
+                    out["journal_blind"] = True
+                    ex["dispatch_failed"] = f"dispatch journal unwritable: {str(exc)[:200]}"
+                    warnings.append("the intake dispatch journal cannot be written, so the 24h token "
+                                    "budget cannot be measured: no more writes this tick")
+                    dispatch = None
+            if dispatch:
                 key = "backlog" if _status_key(dispatch) == "backlog" else "planned"
                 outcome = await sweep_ready(
                     board, platform, status=key,
@@ -1817,21 +1847,8 @@ async def _execute_intake(board: BoardClient, platform, *, rows: list[dict], slu
             if annotations:
                 try:
                     await platform.annotate(slug, iteration_id, annotations)
-                except Exception as exc:
+                except Exception as exc:  # the ledger note is for people; the budget does not read it
                     warnings.append(f"ledger annotation failed: {str(exc)[:200]}")
-                    if ex.get("dispatched"):
-                        out["ledger_blind"] = True
-                    continue
-                if ex.get("dispatched") and not ledger_checked:
-                    ledger_checked = True
-                    seen = await platform.iteration_ledger_rows(slug, iteration_id)
-                    child = ex["dispatched"]["page_id"]
-                    if not any(x.get("card") == child and str((x.get("manager") or {}).get("action") or "")
-                               .startswith(INTAKE_DISPATCHED) for x in seen):
-                        out["ledger_blind"] = True
-                        warnings.append(
-                            "the iteration ledger does not show intake's own dispatch, so the 24h token "
-                            "budget cannot be measured: no more writes this tick")
         except Exception as exc:  # per row: one bad card never ends the tick
             log.warning("planned intake: card %s failed", r.get("page_id"), exc_info=True)
             ex["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"

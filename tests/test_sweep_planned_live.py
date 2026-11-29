@@ -1,5 +1,5 @@
 """sweep_planned live intake (KM2): the writes, the caps, the WIP brake read once, the 24h
-token budget read from the iteration ledger, the ledger-blind stop, continuation of
+token budget read from intake's dispatch journal, the journal-blind stop, continuation of
 In Progress epics, the sweep_attention skip, and the route."""
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -13,6 +13,18 @@ from agents_platform_runners_app.routes import build_routes
 NOW = datetime(2026, 11, 29, 14, 0, tzinfo=timezone.utc)
 SLUG = "kanban-sweep"
 IT = "it-now"
+
+
+@pytest.fixture(autouse=True)
+def _state(tmp_path, monkeypatch):
+    monkeypatch.setenv("AW_WORKSPACE_HOME", str(tmp_path))
+    return tmp_path
+
+
+def journal(*entries):
+    """Pre-seed the dispatch journal: (child, hours_ago)."""
+    for child, hours in entries:
+        kd.intake_journal_add(child, "P0", NOW - timedelta(hours=hours))
 
 
 def card(pid, title=None, *, priority="High", created="2026-11-20T10:00:00.000Z", tags=None,
@@ -70,30 +82,15 @@ class Board:
 
 
 class Platform:
-    def __init__(self, *, iterations=None, ledgers=None, running=(IT, []), blind=False,
-                 dispatch_error="", annotate_error=None):
+    def __init__(self, *, running=(IT, []), dispatch_error="", annotate_error=None):
         self.running = running
-        self.iterations = iterations if iterations is not None else []
-        self.ledgers = ledgers or {}  # iteration id -> rows
-        self.blind, self.dispatch_error, self.annotate_error = blind, dispatch_error, annotate_error
-        self.annotated, self.dispatched, self.truncated = [], [], False
+        self.dispatch_error, self.annotate_error = dispatch_error, annotate_error
+        self.annotated, self.dispatched = [], []
 
     async def running_iteration(self, slug):
         if isinstance(self.running, Exception):
             raise self.running
         return self.running
-
-    async def recent_iterations(self, slug, since):
-        return [i for i in self.iterations if i["started"] >= since], self.truncated
-
-    async def iteration_ledger_rows(self, slug, iteration_id):
-        if isinstance(self.ledgers.get(iteration_id), Exception):
-            raise self.ledgers[iteration_id]
-        rows = list(self.ledgers.get(iteration_id, []))
-        if iteration_id == IT and not self.blind:
-            rows += [{"card": a["card"], "manager": {"action": a["action"], "why": a["why"]}}
-                     for batch in self.annotated for a in batch]
-        return rows
 
     async def annotate(self, slug, iteration_id, items):
         if self.annotate_error:
@@ -284,82 +281,73 @@ def test_lane_count_is_read_once_even_when_the_tick_moves_cards():
 
 # ── 24h budget from the ledger ──────────────────────────────────────────
 
-def _spent_platform(**kw):
-    its = [{"id": "old", "run_id": "w0", "started": NOW - timedelta(hours=30)},
-           {"id": "i1", "run_id": "w1", "started": NOW - timedelta(hours=5)},
-           {"id": "i2", "run_id": "w2", "started": NOW - timedelta(hours=2)}]
-    ledgers = {"old": [{"card": "OLD", "manager": {"action": "intake-dispatched-coder"}}],
-               "i1": [{"card": "X", "manager": {"action": "intake-dispatched-coder"}},
-                      {"card": "Y", "manager": {"action": "dispatched-coder"}}],
-               "i2": [{"card": "X", "manager": {"action": "intake-dispatched-coder"}},
-                      {"card": "W", "manager": {"action": "intake-dispatched-architect"}}]}
-    return Platform(iterations=its, ledgers=ledgers, **kw)
-
-
-def test_budget_sums_only_intake_dispatches_inside_the_window_once_per_card():
+def test_budget_sums_only_journaled_dispatches_inside_the_window_once_per_card():
+    journal(("X", 2), ("X", 1), ("W", 5), ("OLD", 30))
     props = {"X": {"TotalTokens": 30_000_000}, "W": {"TotalTokens": 20_000_000},
-             "Y": {"TotalTokens": 999_000_000}, "OLD": {"TotalTokens": 999_000_000}}
+             "OLD": {"TotalTokens": 999_000_000}, "Y": {"TotalTokens": 999_000_000}}
     parent, kids = epic()
-    res = live(Board([parent], kids, props=props), _spent_platform())
+    res = live(Board([parent], kids, props=props), Platform())
     assert res["budget"]["tokens"] == 50_000_000 and res["budget"]["cards"] == 2
     assert not res["budget"]["blocked"] and res["tick"]["pulled"] == 1
 
 
 def test_budget_at_or_over_the_limit_blocks_every_write():
+    journal(("X", 2), ("W", 3))
     props = {"X": {"TotalTokens": 60_000_000}, "W": {"TotalTokens": 40_000_000}}
     parent, kids = epic()
-    b, p = Board([parent], kids, props=props), _spent_platform()
+    b, p = Board([parent], kids, props=props), Platform()
     res = live(b, p)
     assert res["budget"]["blocked"] and b.writes == [] and p.dispatched == []
     assert row(res, "P")["held_back"].startswith("token budget")
     props["W"]["TotalTokens"] = 39_999_999
-    assert not live(Board([parent], kids, props=props), _spent_platform())["budget"]["blocked"]
+    assert not live(Board([parent], kids, props=props), Platform())["budget"]["blocked"]
 
 
-@pytest.mark.parametrize("plat", [
-    Platform(iterations=[{"id": "i", "run_id": "w", "started": NOW}], ledgers={"i": RuntimeError("503")}),
-])
-def test_unreadable_ledger_fails_closed(plat):
+def test_a_dispatch_is_journaled_and_counts_against_the_next_tick():
+    """The budget must see what intake itself launched, whatever the ledger shows."""
+    parent, kids = epic()
+    props = {"Pc0": {"TotalTokens": 100_000_000}}
+    res = live(Board([parent], kids, props=props), Platform())
+    assert res["tick"]["dispatched"] == 1
+    again = live(Board([parent], kids, props=props), Platform(), now=NOW + timedelta(hours=1))
+    assert again["budget"]["tokens"] == 100_000_000 and again["budget"]["blocked"]
+    assert again["tick"]["pulled"] == 0 and again["tick"]["dispatched"] == 0
+
+
+def test_unreadable_journal_fails_closed(_state):
+    d = _state / "data" / "agents-platform-runners"
+    d.mkdir(parents=True)
+    (d / "planned-intake-dispatches.jsonl").write_text("not json\n")
     parent, kids = epic()
     b = Board([parent], kids)
-    res = live(b, plat)
+    res = live(b, Platform())
     assert res["budget"]["blocked"] and "unreadable" in res["budget"]["reason"] and b.writes == []
 
 
-def test_truncated_iteration_list_fails_closed():
+def test_dry_run_reports_the_budget():
     parent, kids = epic()
-    p = _spent_platform()
-    p.truncated = True
-    b = Board([parent], kids)
-    assert live(b, p)["budget"]["blocked"] and b.writes == []
-
-
-def test_dry_run_reports_the_budget_only_when_an_iteration_plan_is_named():
-    parent, kids = epic()
-    res = dry(Board([parent], kids), _spent_platform(), iteration_plan_slug=SLUG)
-    assert res["budget"]["checked"] is True
     res = dry(Board([parent], kids), Platform())
-    assert res["budget"]["checked"] is False
+    assert res["budget"]["checked"] is True and res["budget"]["tokens"] == 0
 
 
-# ── ledger blind ────────────────────────────────────────────────────────
-
-def test_a_ledger_that_does_not_show_the_dispatch_stops_the_tick():
+def test_an_unwritable_journal_stops_the_tick_before_any_dispatch(monkeypatch):
     a, ka = epic(pid="A")
     z, kz = epic(pid="Z", created="2026-11-21T00:00:00.000Z")
-    b, p = Board([a, z], ka + kz), Platform(blind=True)
+    monkeypatch.setattr(kd, "intake_journal_add", lambda *a_, **k: (_ for _ in ()).throw(OSError("disk full")))
+    b, p = Board([a, z], ka + kz), Platform()
     res = live(b, p, max_parents=2)
-    assert res["ledger_blind"] is True and len(p.dispatched) == 1
-    assert b.of("move", "Z") == [] and "ledger-blind" in row(res, "Z")["executed"]["skipped"]
-    assert any("cannot be measured" in w for w in res["warnings"])
+    assert res["journal_blind"] is True and p.dispatched == []
+    assert b.of("move", "Z") == [] and "journal-blind" in row(res, "Z")["executed"]["skipped"]
+    assert "unwritable" in row(res, "A")["executed"]["dispatch_failed"]
 
 
-def test_a_failed_annotation_stops_the_tick_too():
+def test_a_failed_annotation_is_only_a_warning():
     a, ka = epic(pid="A")
     z, kz = epic(pid="Z", created="2026-11-21T00:00:00.000Z")
     b, p = Board([a, z], ka + kz), Platform(annotate_error="HTTP 500")
     res = live(b, p, max_parents=2)
-    assert res["ledger_blind"] is True and b.of("move", "Z") == []
+    assert "journal_blind" not in res and any("annotation failed" in w for w in res["warnings"])
+    assert len(p.dispatched) == 2
 
 
 # ── sweep_attention: epic-managed-by-intake ─────────────────────────────
@@ -374,9 +362,9 @@ class AttnBoard(Board):
         return {"cards": [{"page_id": self.parent["page_id"], "title": "E", "status": "In Progress"}]}
 
 
-def _attention(board, platform=None):
+def _attention(board, platform=None, intake_live=True):
     plat = platform or Platform()
-    out = asyncio.run(kd.sweep_attention(board, plat))
+    out = asyncio.run(kd.sweep_attention(board, plat, intake_live=intake_live))
     return out, plat
 
 
@@ -393,6 +381,16 @@ def test_attention_skips_an_epic_intake_manages_and_drives_one_it_does_not():
     assert out["results"][0].get("run_id")
 
 
+def test_attention_leaves_every_epic_to_the_pm_until_live_intake_is_enabled():
+    pr, ks = epic(2, pid="E", status="In Progress")
+    out, plat = _attention(AttnBoard(pr, ks), intake_live=False)
+    assert out["results"][0].get("run_id") and plat.dispatched
+    sent = str(plat.dispatched[0][1])
+    assert "dispatch every open Backlog or Ready" in sent
+    out, plat = _attention(AttnBoard(pr, ks), intake_live=True)
+    assert out["results"][0]["skipped"] == "epic-managed-by-intake"
+
+
 def test_attention_skips_an_epic_whose_child_is_in_flight_and_unreadable_children_go_to_the_pm():
     pr, ks = epic(2, pid="E", status="In Progress")
     ks[0]["status"] = "In Progress"
@@ -405,9 +403,11 @@ def test_attention_skips_an_epic_whose_child_is_in_flight_and_unreadable_childre
     assert out["results"][0].get("run_id")
 
 
-def test_the_driver_brief_no_longer_tells_the_pm_to_dispatch_children():
-    assert "dispatch every open Backlog or Ready" not in kd._DRIVER_BRIEF
-    assert "do not dispatch its Backlog or Ready children yourself" in kd._DRIVER_BRIEF
+def test_the_intake_driver_brief_does_not_tell_the_pm_to_dispatch_children():
+    assert "dispatch every open Backlog or Ready" in kd._DRIVER_BRIEF  # unchanged until intake is live
+    assert "dispatch every open Backlog or Ready" not in kd._DRIVER_BRIEF_INTAKE
+    assert "do not dispatch its Backlog or Ready children yourself" in kd._DRIVER_BRIEF_INTAKE
+    assert kd.build_driver_input({"title": "t"}, intake_live=True).startswith(kd._DRIVER_BRIEF_INTAKE)
 
 
 # ── the route ───────────────────────────────────────────────────────────
@@ -444,46 +444,25 @@ def test_route_maps_a_refusal_to_409_and_serialises_live_ticks(monkeypatch):
     assert r.status_code == 409 and "no running iteration" in r.json()["detail"]
 
 
-# ── the real PlatformClient reads ───────────────────────────────────────
-
-class _Resp:
-    def __init__(self, status, body):
-        self.status_code, self._body = status, body
-
-    def json(self):
-        return self._body
-
-
-class _Http:
-    def __init__(self, resp):
-        self.resp = resp
-
-    async def get(self, url, params=None):
-        return self.resp
+def test_the_tick_lock_refuses_a_second_holder_even_from_another_open_file():
+    with kd.intake_tick_lock():
+        with pytest.raises(kd.PlannedIntakeRefused):
+            with kd.intake_tick_lock():
+                pass
+    with kd.intake_tick_lock():  # released
+        pass
 
 
-def test_recent_iterations_keeps_only_the_24h_window_and_flags_a_cut_short_list():
-    fmt = lambda h: (NOW - timedelta(hours=h)).replace(tzinfo=None).isoformat()  # AP-MT: naive UTC
-    rows = [{"id": "a", "started_at": fmt(1)}, {"id": "b", "started_at": fmt(23)},
-            {"id": "c", "started_at": fmt(25)}]
-    pc = kd.PlatformClient(_Http(_Resp(200, rows)), "http://x")
-    kept, cut = asyncio.run(pc.recent_iterations(SLUG, NOW - timedelta(hours=24)))
-    assert [i["id"] for i in kept] == ["a", "b"] and cut is False
-    full = [{"id": str(i), "started_at": fmt(1)} for i in range(100)]
-    kept, cut = asyncio.run(kd.PlatformClient(_Http(_Resp(200, full)), "http://x")
-                            .recent_iterations(SLUG, NOW - timedelta(hours=24)))
-    assert len(kept) == 100 and cut is True
-    with pytest.raises(RuntimeError):
-        asyncio.run(kd.PlatformClient(_Http(_Resp(200, [{"id": "z", "started_at": "garbage"}])), "http://x")
-                    .recent_iterations(SLUG, NOW))
-    with pytest.raises(RuntimeError):
-        asyncio.run(kd.PlatformClient(_Http(_Resp(503, [])), "http://x").recent_iterations(SLUG, NOW))
+def test_route_refuses_a_live_tick_while_another_process_holds_the_lock(monkeypatch):
+    ran = []
 
+    async def fake(*a, **k):
+        ran.append(1)
+        return {"results": []}
 
-def test_iteration_ledger_rows_treats_no_workflow_run_as_empty_and_other_errors_as_failures():
-    assert asyncio.run(kd.PlatformClient(_Http(_Resp(409, {})), "http://x")
-                       .iteration_ledger_rows(SLUG, "i")) == []
-    assert asyncio.run(kd.PlatformClient(_Http(_Resp(200, {"rows": [{"card": "c"}]})), "http://x")
-                       .iteration_ledger_rows(SLUG, "i")) == [{"card": "c"}]
-    with pytest.raises(RuntimeError):
-        asyncio.run(kd.PlatformClient(_Http(_Resp(500, {})), "http://x").iteration_ledger_rows(SLUG, "i"))
+    monkeypatch.setattr(kd, "sweep_planned", fake)
+    c = TestClient(build_routes(dict(CFG)))
+    with kd.intake_tick_lock():
+        r = c.post("/kanban/sweep-planned", json={"dry_run": False, "iteration_plan_slug": SLUG}, headers=H)
+        assert r.status_code == 409 and "already running" in r.json()["detail"] and ran == []
+        assert c.post("/kanban/sweep-planned", json={}, headers=H).status_code == 200  # a dry run is not blocked

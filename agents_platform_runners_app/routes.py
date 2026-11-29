@@ -197,6 +197,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
                     board, kanban_dispatch.PlatformClient(client, platform_base_mod.resolve(cfg)),
                     limit=limit, dry_run=bool(data.get("dry_run")),
                     plan_slug=plan_slug,
+                    intake_live=bool(cfg.get(kanban_dispatch.PLANNED_INTAKE_LIVE_SETTING)),
                     agent_slug=data.get("agent_slug") or kanban_dispatch.ATTENTION_DRIVER_AGENT)
 
         task = asyncio.create_task(_run())
@@ -214,7 +215,6 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
             raise HTTPException(422, str(exc)) from exc
 
     planned_tasks: set[asyncio.Task] = set()
-    planned_live_lock = asyncio.Lock()
 
     @app.post("/kanban/sweep-planned", dependencies=[Depends(require_execute_secret)])
     async def sweep_planned(data: dict = Body(default_factory=dict)) -> dict:
@@ -251,9 +251,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
                         read_coder_setting=lambda: cfg.get(kanban_dispatch.DEFAULT_CODER_SETTING))
             if dry_run:
                 return await _tick()
-            if planned_live_lock.locked():
-                raise kanban_dispatch.PlannedIntakeRefused("another live intake tick is already running")
-            async with planned_live_lock:
+            with kanban_dispatch.intake_tick_lock():  # across workers, not just this process
                 return await _tick()
 
         task = asyncio.create_task(_run())
