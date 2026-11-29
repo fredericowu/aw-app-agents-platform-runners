@@ -213,33 +213,64 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         except kanban_dispatch.CoderDispatchError as exc:
             raise HTTPException(422, str(exc)) from exc
 
+    planned_tasks: set[asyncio.Task] = set()
+    planned_live_lock = asyncio.Lock()
+
     @app.post("/kanban/sweep-planned", dependencies=[Depends(require_execute_secret)])
     async def sweep_planned(data: dict = Body(default_factory=dict)) -> dict:
-        """Which Planned cards intake would pull (KM1: selection and dry run
-        only). ``dry_run`` defaults to true; false is refused with 409."""
+        """Planned intake (Kanban Motion). ``dry_run`` defaults to true: a report of what would
+        be pulled and dispatched, writing nothing. ``dry_run: false`` writes, and is refused
+        (409) unless ``iteration_plan_slug`` names a Plan with a running iteration, or while
+        another live tick is running. ``plan_slug`` only narrows which Planned cards are read.
+        Like sweep-attention it answers ``pending`` after 24s and lets the tick finish."""
         token = cfg.get("agents_platform_token")
         workspace = kanban_dispatch._this_workspace()
         if not token:
             raise HTTPException(503, f"Agents Platform dispatcher unavailable in workspace {workspace!r}")
-        if data.get("dry_run", True) is not True:
-            raise HTTPException(409, "sweep-planned is dry run only in this version (KM1)")
-        plan_slug = data.get("plan_slug")
-        if plan_slug is not None and not (
-                isinstance(plan_slug, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", plan_slug)):
-            raise HTTPException(422, "plan_slug must be a plan slug")
+        dry_run = data.get("dry_run", True)
+        if not isinstance(dry_run, bool):
+            raise HTTPException(422, "dry_run must be a boolean")
+        slug_re = r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}"
+        slugs = {}
+        for key in ("plan_slug", "iteration_plan_slug"):
+            value = data.get(key)
+            if value is not None and not (isinstance(value, str) and re.fullmatch(slug_re, value)):
+                raise HTTPException(422, f"{key} must be a plan slug")
+            slugs[key] = value
         board = kanban_dispatch.BoardClient(
             base_url=kanban_dispatch.board_base_url(prefer_loopback=True))
+
+        async def _run() -> dict:
+            async def _tick() -> dict:
+                async with httpx.AsyncClient(
+                        timeout=30, headers={"Authorization": f"Bearer {token}"}) as client:
+                    return await kanban_dispatch.sweep_planned(
+                        board, kanban_dispatch.PlatformClient(client, platform_base_mod.resolve(cfg)),
+                        dry_run=dry_run, plan_slug=slugs["plan_slug"],
+                        iteration_plan_slug=slugs["iteration_plan_slug"],
+                        read_coder_setting=lambda: cfg.get(kanban_dispatch.DEFAULT_CODER_SETTING))
+            if dry_run:
+                return await _tick()
+            if planned_live_lock.locked():
+                raise kanban_dispatch.PlannedIntakeRefused("another live intake tick is already running")
+            async with planned_live_lock:
+                return await _tick()
+
+        task = asyncio.create_task(_run())
+        planned_tasks.add(task)
+        task.add_done_callback(planned_tasks.discard)
+        done, _ = await asyncio.wait({task}, timeout=24)
+        if not done:
+            return {"ok": True, "pending": True,
+                    "detail": "intake still running; its result is on the iteration ledger and the cards"}
         try:
-            async with httpx.AsyncClient(
-                    timeout=30, headers={"Authorization": f"Bearer {token}"}) as client:
-                result = await kanban_dispatch.sweep_planned(
-                    board, kanban_dispatch.PlatformClient(client, platform_base_mod.resolve(cfg)),
-                    dry_run=True, plan_slug=plan_slug)
+            return {"ok": True, **task.result()}
         except kanban_dispatch.BoardUnavailable as exc:
             raise HTTPException(502, f"board unavailable: {exc}") from exc
+        except kanban_dispatch.CoderDispatchError as exc:
+            raise HTTPException(422, str(exc)) from exc
         except kanban_dispatch.PlannedIntakeRefused as exc:
             raise HTTPException(409, str(exc)) from exc
-        return {"ok": True, **result}
 
     @app.get("/status")
     async def status() -> dict:

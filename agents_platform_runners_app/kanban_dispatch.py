@@ -46,6 +46,7 @@ import urllib.request
 import uuid
 
 from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import platform_base as platform_base_mod
@@ -548,6 +549,42 @@ class PlatformClient:
         rows = (ledger.json() or {}).get("rows") or []
         return running["id"], [r["card"] for r in rows if r.get("gate_candidate")]
 
+    async def recent_iterations(self, plan_slug: str, since: datetime) -> tuple[list[dict], bool]:
+        """The plan's iterations that started at or after ``since``, newest first, and whether
+        the list may be cut short (a full page whose oldest row is still inside the window)."""
+        page = 100
+        resp = await self._c.get(f"{self._base}/api/plans/{plan_slug}/iterations", params={"limit": page})
+        if resp.status_code != 200:
+            raise RuntimeError(f"plan iterations lookup failed (HTTP {resp.status_code})")
+        rows = resp.json() or []
+
+        def _started(it: dict) -> datetime | None:
+            raw = str(it.get("started_at") or "").replace("Z", "+00:00")
+            try:
+                dt = datetime.fromisoformat(raw)
+            except ValueError:
+                return None
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+        kept = []
+        for it in rows:
+            st = _started(it)
+            if st is None:
+                raise RuntimeError(f"iteration {it.get('id')} has no readable started_at")
+            if st >= since:
+                kept.append(it)
+        return kept, len(rows) >= page and len(kept) == len(rows)
+
+    async def iteration_ledger_rows(self, plan_slug: str, iteration_id: str) -> list[dict]:
+        """The iteration's ledger rows (``card``, ``runs``, ``manager``...). An iteration with no
+        workflow run has no ledger (409) and no rows."""
+        resp = await self._c.get(f"{self._base}/api/plans/{plan_slug}/iterations/{iteration_id}/ledger")
+        if resp.status_code == 409:
+            return []
+        if resp.status_code != 200:
+            raise RuntimeError(f"iteration ledger lookup failed (HTTP {resp.status_code})")
+        return (resp.json() or {}).get("rows") or []
+
     async def pending_questions(self) -> dict[str, dict]:
         """Pending ask_human questions keyed by dashless notion_task_id (newest wins)."""
         resp = await self._c.get(f"{self._base}/api/human-questions",
@@ -798,8 +835,10 @@ _DRIVER_BRIEF = (
     "build, debugger failure, qa verify), always passing this card's page_id. If that agent "
     "cannot unblock it, try the next. Do not do their work yourself; do not stack a run on a "
     "card with one in flight.\n"
-    "3. An epic (the card has ChildCards) is its children: dispatch every open Backlog or Ready "
-    "child, and close the parent only once every child is Done, Self-closed or Archived.\n"
+    "3. An epic (the card has ChildCards) is advanced by Kanban Motion intake, which dispatches its "
+    "children one at a time, oldest first: do not dispatch its Backlog or Ready children yourself. "
+    "Your part is to close the parent once every child is Done, Self-closed or Archived, and to "
+    "unblock a child that needs a decision.\n"
     "4. Add every blocker answer that was not already in Q&A with qa_propose_create, tagged "
     "unblocking.\n"
     "5. Never move a card to Planned, and never move a Need Human card while it waits. A human "
@@ -876,6 +915,7 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     # Started with the pass (inside the work the provisional timer covers), awaited per card.
     lookup = asyncio.ensure_future(_fetch_questions()) if cards else None
     sem = asyncio.Semaphore(ATTENTION_CONCURRENCY)
+    holds_cell: dict = {}
 
     async def _one(summary: dict) -> dict:
         page_id = summary.get("page_id") or ""
@@ -896,6 +936,9 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                     return {**row, "skipped": "parked-on-human", "detail": parked}
                 if QA_FINDINGS_TAG in _card_tags(card):
                     return {**row, "skipped": "qa-findings-card"}
+                managed = await _epic_managed(board, platform, card, questions, holds_cell)
+                if managed:
+                    return {**row, "skipped": "epic-managed-by-intake", "detail": managed}
                 path, payload = dispatch_payload(
                     {**card, "agent_slug": agent_slug, "workflow_slug": ""},
                     build_driver_input(card, summary), default_target_slug=default_target_slug)
@@ -934,6 +977,36 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     elif plan_slug and not dry_run:
         out["annotation"] = {"annotated": 0, "reason": "no-running-iteration"}
     return out
+
+
+async def _epic_managed(board: BoardClient, platform, card: dict, questions: dict, holds_cell: dict) -> str | None:
+    """Why Kanban Motion intake owns this In Progress parent, or None when the Project Manager
+    should drive it. Intake owns an epic that has a child in flight or a dispatchable child and
+    that intake itself would continue (same eligibility as ``sweep_planned``), so the two never
+    both dispatch one epic and never both leave it alone. Any doubt returns None: a parent that
+    cannot be judged goes to the Project Manager as before."""
+    ids = card.get("child_cards") or []
+    if _status_key(card) != "in progress" or not ids:
+        return None
+    try:
+        if await _parent_skip(board, platform, card, questions=questions, plan_cache={}, planned_ids=None):
+            return None
+        if "holds" not in holds_cell:
+            try:
+                info = await platform.size_holds()
+                holds_cell["holds"] = info["holds"] if info.get("mode") == "enforce" else {}
+            except Exception:
+                holds_cell["holds"] = {}
+        plan = await _pick_child(board, platform, ids, held=lambda i: holds_cell["holds"].get(_norm_id(i)),
+                                 default_coder=None, sem=asyncio.Semaphore(PLANNED_CONCURRENCY), warnings=[])
+    except Exception:
+        log.warning("attention sweep: epic ownership check failed for %s", card.get("page_id"), exc_info=True)
+        return None
+    if plan.get("in_flight_child"):
+        return f"{plan['no_dispatch']} (intake advances this epic)"
+    if plan.get("dispatch"):
+        return f"next child {plan['dispatch']['title']!r} (intake dispatches it)"
+    return None
 
 
 def _norm_id(page_id) -> str:
@@ -1263,7 +1336,7 @@ __all__ = ["BoardClient", "BoardUnavailable", "PlatformClient", "build_run_input
            "sweep_ready", "report_qa_findings", "RUN_ID_PROPERTY", "DEFAULT_TARGET_SLUG", "CLAIM_SIDE"]
 
 
-# ── Planned intake (Kanban Motion, slice KM1: selection and dry run only) ──
+# ── Planned intake (Kanban Motion: KM1 selection + dry run, KM2 live intake) ──
 
 PLANNED_DECISION_TAG = "decision"
 PLANNED_PLAN_MOTION_WORKFLOW = "plan-motion"
@@ -1272,8 +1345,15 @@ PLANNED_MAX_PARENTS_PER_TICK = 1
 PLANNED_HARD_MAX_PARENTS = 3
 PLANNED_MAX_DISPATCHES_PER_TICK = 3
 PLANNED_TOKEN_BUDGET_24H = 100_000_000
+PLANNED_BUDGET_WINDOW_H = 24
 PLANNED_LIST_LIMIT = 100
 PLANNED_CONCURRENCY = 4
+# Same default the single-card execute route uses for a card with no TargetSlug.
+PLANNED_DEFAULT_TARGET = "kanban-tasks"
+# The iteration-ledger annotation actions intake writes. The 24h budget is the sum of
+# TotalTokens over the cards annotated with INTAKE_DISPATCHED in the last 24h of iterations.
+INTAKE_DISPATCHED = "intake-dispatched"
+INTAKE_PULLED = "intake-pulled"
 _PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _OPEN_CHILD = ("backlog", "planned")
 _IN_MOTION_CHILD = ("in progress", "ready")
@@ -1281,7 +1361,8 @@ _TERMINAL_CHILD = ("done", "archived", "auto-resolved", "self-closed", "not need
 
 
 class PlannedIntakeRefused(RuntimeError):
-    """sweep_planned was asked to write. KM1 is selection and dry run only."""
+    """sweep_planned was asked to write and may not (no running Plan iteration, no
+    iteration Plan named, or another live tick is already running)."""
 
 
 def _status_key(card: dict) -> str:
@@ -1313,27 +1394,183 @@ def order_children(child_ids: list[str], by_id: dict[str, dict]) -> tuple[list[s
             "created_time, then title (relation order disagreed)")
 
 
+async def _parent_skip(board: BoardClient, platform, card: dict, *, questions: dict,
+                       plan_cache: dict, planned_ids: set | None) -> dict | None:
+    """The skip fields that keep a parent out of intake (Planned pull AND In Progress
+    continuation), or None when it is eligible. ``planned_ids`` is the set of Planned card
+    ids for the parent-is-planned rule, None for an In Progress parent. sweep_attention asks
+    the same question (epic-managed-by-intake), so the two can never disagree about who
+    owns an epic."""
+    page_id = card.get("page_id") or ""
+    tags = _card_tags(card)
+    if PLANNED_DECISION_TAG in tags:
+        return {"skipped": "decision-tag"}
+    if QA_FINDINGS_TAG in tags:
+        return {"skipped": "qa-findings-card"}
+    if planned_ids is not None and card.get("parent_card") and card["parent_card"] in planned_ids:
+        return {"skipped": "parent-is-planned", "detail": card["parent_card"]}
+    slug = card.get("plan_slug")
+    if slug:
+        if slug not in plan_cache:
+            plan_cache[slug] = await platform.plan(slug)
+        p = plan_cache[slug]
+        if (p and p.get("status") == "active"
+                and p.get("follow_up_workflow_slug") == PLANNED_PLAN_MOTION_WORKFLOW):
+            return {"skipped": "plan-pulls-its-own-cards", "detail": slug}
+    q = questions.get(_norm_id(page_id))
+    if q:
+        return {"skipped": "pending-ask-human", "detail": f"{q.get('id')} by {q.get('agent_slug')}"}
+    props = await asyncio.to_thread(board.properties, page_id, ["SweepBlock"])
+    parked = human_judged_block(props.get("SweepBlock"))
+    if parked:
+        return {"skipped": "human-judged-block", "detail": parked[:200]}
+    return None
+
+
+async def _pick_child(board: BoardClient, platform, ids: list[str], *, held: Callable[[str], dict | None],
+                      default_coder: str | None, sem: asyncio.Semaphore, warnings: list[str]) -> dict:
+    """Which child of a parent to dispatch next. One in flight per parent, oldest first.
+
+    Returns fields to merge into a row: ``children``; ``dispatch`` (page_id, title, status,
+    agent_slug, agent_source) or None with ``no_dispatch`` saying why; ``in_flight_child``
+    when one is already moving. A child that cannot be read fails closed (no pick)."""
+    out: dict = {"children": len(ids)}
+    if not ids:
+        return {**out, "dispatch": None,
+                "no_dispatch": "no children: pulled, the Project Manager routes it"}
+    async with sem:
+        kids = await asyncio.gather(
+            *(asyncio.to_thread(board.card, i, with_content=False) for i in ids),
+            return_exceptions=True)
+    by_id = {}
+    for i, k in zip(ids, kids):
+        if isinstance(k, dict):
+            by_id[i] = {**k, "page_id": k.get("page_id") or i}
+        else:
+            warnings.append(f"child {i} unreadable: {str(k)[:120]}")
+    if len(by_id) < len(ids):
+        return {**out, "dispatch": None,
+                "no_dispatch": "a child could not be read: no dispatch picked (fails closed)"}
+    order, rule = order_children(ids, by_id)
+    out["child_order_rule"] = rule
+    out["child_status"] = {s: sum(1 for i in order if _status_key(by_id[i]) == s)
+                           for s in sorted({_status_key(by_id[i]) for i in order})}
+    if all(_status_key(by_id[i]) in _TERMINAL_CHILD for i in order):
+        return {**out, "dispatch": None,
+                "no_dispatch": "all children terminal: pulled, the Project Manager closes it"}
+    # one child in flight per parent; a child parked on a human does not count
+    for i in order:
+        c = by_id[i]
+        if _status_key(c) in _IN_MOTION_CHILD:
+            props = await asyncio.to_thread(board.properties, i, ["SweepBlock"])
+            if not human_judged_block(props.get("SweepBlock")):
+                return {**out, "dispatch": None, "no_dispatch": f"child in flight: {c.get('title')}",
+                        "in_flight_child": i}
+    for i in order:
+        c = by_id[i]
+        if _status_key(c) not in _OPEN_CHILD:
+            continue
+        if PLANNED_DECISION_TAG in _card_tags(c):
+            continue
+        if held(i):
+            continue
+        latest = await platform.latest_run(i)
+        if latest and latest.get("status") in ACTIVE_RUN_STATUSES:
+            return {**out, "dispatch": None,
+                    "no_dispatch": f"child has a run in flight: {c.get('title')}", "in_flight_child": i}
+        explicit = (c.get("agent_slug") or "").strip()
+        return {**out, "dispatch": {"page_id": i, "title": c.get("title"), "status": c.get("status"),
+                                    "agent_slug": explicit or default_coder,
+                                    "agent_source": "AgentSlug" if explicit else "default coder"}}
+    return {**out, "dispatch": None,
+            "no_dispatch": "no open child is dispatchable (decision tag, size hold or none open)"}
+
+
+def _as_tokens(value) -> int:
+    try:
+        return max(0, int(float(value)))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def intake_spend(board: BoardClient, platform, plan_slug: str, *, now: datetime | None = None) -> dict:
+    """Tokens spent by cards intake dispatched in the last 24h, read from the Plan's iteration
+    ledgers: every ledger row annotated ``intake-dispatched*`` in an iteration that started in
+    the window, summed over that card's TotalTokens. TotalTokens is the card's lifetime total,
+    so this over-counts a card that had spend before intake touched it: the safe direction.
+    Raises on anything it cannot read, and the caller fails closed."""
+    now = now or datetime.now(timezone.utc)
+    since = now - timedelta(hours=PLANNED_BUDGET_WINDOW_H)
+    iterations, truncated = await platform.recent_iterations(plan_slug, since)
+    if truncated:
+        raise RuntimeError("iteration list truncated inside the 24h window")
+    sem = asyncio.Semaphore(PLANNED_CONCURRENCY)
+
+    async def _rows(it: dict) -> list[dict]:
+        async with sem:
+            return await platform.iteration_ledger_rows(plan_slug, it["id"])
+
+    ledgers = await asyncio.gather(*(_rows(it) for it in iterations if it.get("run_id")))
+    cards: dict[str, str] = {}
+    for rows in ledgers:
+        for r in rows:
+            m = r.get("manager") or {}
+            if str(m.get("action") or "").startswith(INTAKE_DISPATCHED) and r.get("card"):
+                cards[r["card"]] = m["action"]
+    total = 0
+    for pid in cards:
+        props = await asyncio.to_thread(board.properties, pid, ["TotalTokens"])
+        total += _as_tokens(props.get("TotalTokens"))
+    return {"tokens": total, "cards": len(cards), "iterations": len(iterations)}
+
+
 async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
                         dry_run: bool = True, plan_slug: str | None = None,
+                        iteration_plan_slug: str | None = None,
                         page_id: str | None = None,
                         limit: int = PLANNED_LIST_LIMIT,
                         wip_threshold: int = PLANNED_WIP_THRESHOLD,
                         max_parents: int = PLANNED_MAX_PARENTS_PER_TICK,
                         max_dispatches: int = PLANNED_MAX_DISPATCHES_PER_TICK,
-                        token_budget_24h: int = PLANNED_TOKEN_BUDGET_24H) -> dict:
-    """Which Planned cards would intake pull, and which child of each would be dispatched.
+                        token_budget_24h: int = PLANNED_TOKEN_BUDGET_24H,
+                        read_coder_setting: Callable[[], object] | None = None,
+                        default_target_slug: str = PLANNED_DEFAULT_TARGET,
+                        now: datetime | None = None) -> dict:
+    """Pull Planned cards and keep their epics moving, or report what that would do.
 
-    KM1 is read-only: no card move, no stamp, no comment, no dispatch, no hold written.
-    ``dry_run=False`` is refused. One row per Planned card: ``would-pull`` (with the
-    child and agent it would dispatch, or ``no-dispatch`` and why) or ``skipped`` with a
-    named reason. ``this_tick`` marks the rows the caps would let through right now.
+    ``dry_run=True`` (the default) is read-only: no card move, stamp, comment, dispatch or
+    hold. One row per Planned card: ``would-pull`` (with the child and agent it would
+    dispatch, or ``no-dispatch`` and why) or ``skipped`` with a named reason; plus one
+    ``would-continue`` row per In Progress parent that has children, since intake (not the
+    Project Manager) advances those. ``this_tick`` marks the rows the caps let through now.
+
+    ``dry_run=False`` writes, and only inside a running iteration of ``iteration_plan_slug``
+    (it needs the iteration for the ledger that the token budget is read from); otherwise
+    it raises PlannedIntakeRefused before touching anything. Order of a live tick: lane
+    counts read once (WIP brake), 24h budget read, continuation dispatches, then pulls. A
+    pulled parent moves to In Progress, gets PlanSlug stamped only if it was empty and one
+    comment naming the iteration; the child goes through ``sweep_ready``'s single-card path
+    (claim, fence, size hold, agent validation, run id stamp).
     """
-    if not dry_run:
-        raise PlannedIntakeRefused(
-            "sweep_planned is selection and dry run only in this version (KM1); "
-            "live intake ships in a later slice")
+    live = not dry_run
+    iteration_id = None
+    if live:
+        if not iteration_plan_slug:
+            raise PlannedIntakeRefused(
+                "live intake needs iteration_plan_slug: it only runs inside a running Plan iteration")
+        try:
+            found = await platform.running_iteration(iteration_plan_slug)
+        except Exception as exc:
+            raise PlannedIntakeRefused(
+                f"live intake refused: the running iteration of {iteration_plan_slug!r} "
+                f"could not be read ({str(exc)[:200]})") from exc
+        if not found:
+            raise PlannedIntakeRefused(
+                f"live intake refused: plan {iteration_plan_slug!r} has no running iteration")
+        iteration_id = found[0]
+    now = now or datetime.now(timezone.utc)
     max_parents = max(1, min(int(max_parents), PLANNED_HARD_MAX_PARENTS))
-    # 1. WIP brake: lane counts first, once, before anything else is read.
+    # 1. WIP brake: lane counts first, once, before anything else is read or moved.
     wip: dict = {"threshold": wip_threshold}
     try:
         counts = await asyncio.to_thread(board.lane_counts)
@@ -1349,23 +1586,42 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
     except Exception as exc:  # fail closed: an unreadable count never opens the brake
         wip.update(blocked=True, reason=f"lane counts unreadable: {str(exc)[:200]}")
 
+    # 2. 24h token budget, from the iteration ledger.
+    budget: dict = {"limit": token_budget_24h, "window_hours": PLANNED_BUDGET_WINDOW_H}
+    if not iteration_plan_slug:
+        budget.update(blocked=False, checked=False, note="not evaluated: no iteration_plan_slug")
+    else:
+        try:
+            spent = await intake_spend(board, platform, iteration_plan_slug, now=now)
+            budget.update(spent, checked=True, blocked=spent["tokens"] >= token_budget_24h)
+            if budget["blocked"]:
+                budget["reason"] = f"{spent['tokens']} tokens in the last 24h >= budget {token_budget_24h}"
+        except Exception as exc:  # fail closed: an unreadable ledger never opens the budget
+            budget.update(blocked=True, checked=False,
+                          reason=f"budget unreadable: {type(exc).__name__}: {str(exc)[:200]}")
+
     caps = {"max_parents_per_tick": max_parents, "hard_max_parents": PLANNED_HARD_MAX_PARENTS,
             "max_dispatches_per_tick": max_dispatches, "one_child_in_flight_per_parent": True,
-            "token_budget_24h": token_budget_24h,
-            "token_budget_check": "not evaluated in KM1 (needs the live iteration ledger)"}
-    out: dict = {"dry_run": True, "plan_slug": plan_slug, "wip": wip, "caps": caps}
+            "token_budget_24h": token_budget_24h}
+    out: dict = {"dry_run": dry_run, "plan_slug": plan_slug, "wip": wip, "budget": budget, "caps": caps}
+    if live:
+        out.update(iteration_plan_slug=iteration_plan_slug, iteration_id=iteration_id)
 
     planned = await asyncio.to_thread(board.ready_cards, "planned", limit, plan_slug or None)
     out["scanned"] = len(planned)
     out["list_truncated"] = len(planned) >= limit
+    in_progress = await asyncio.to_thread(board.ready_cards, "running", limit, None)
+    in_progress = [c for c in in_progress if c.get("child_cards")]
+    out["in_progress_parents_scanned"] = len(in_progress)
     if page_id:  # card scope: evaluate only this card (parent-is-planned still sees the full list)
         planned_ids_all = {c.get("page_id") for c in planned}
         out["page_id"] = page_id
         planned_scope = [c for c in planned if _norm_id(c.get("page_id")) == _norm_id(page_id)]
+        in_progress = [c for c in in_progress if _norm_id(c.get("page_id")) == _norm_id(page_id)]
     else:
         planned_ids_all, planned_scope = None, planned
-    planned = planned_scope
-    planned = sorted(planned, key=_planned_sort_key)
+    planned = sorted(planned_scope, key=_planned_sort_key)
+    in_progress = sorted(in_progress, key=_planned_sort_key)
     planned_ids = planned_ids_all if planned_ids_all is not None else {c.get("page_id") for c in planned}
 
     warnings: list[str] = []
@@ -1395,148 +1651,187 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
         default_coder = None
         warnings.append(f"default coder unreadable: {str(exc)[:200]}")
 
-    def _held(page_id: str) -> dict | None:
-        h = holds.get(_norm_id(page_id))
+    def _held(pid: str) -> dict | None:
+        h = holds.get(_norm_id(pid))
         return h if h and hold_mode == "enforce" else None
 
     sem = asyncio.Semaphore(PLANNED_CONCURRENCY)
 
-    async def _evaluate(card: dict) -> dict:
-        page_id = card.get("page_id") or ""
-        row = {"page_id": page_id, "title": card.get("title"), "priority": card.get("priority"),
-               "created_time": card.get("created_time"), "plan_slug": card.get("plan_slug")}
+    async def _evaluate(card: dict, *, continuing: bool) -> dict:
+        pid = card.get("page_id") or ""
+        row = {"page_id": pid, "title": card.get("title"), "priority": card.get("priority"),
+               "created_time": card.get("created_time"), "plan_slug": card.get("plan_slug"),
+               "kind": "continue" if continuing else "pull"}
         async with sem:
             try:
-                tags = _card_tags(card)
-                if PLANNED_DECISION_TAG in tags:
-                    return {**row, "skipped": "decision-tag"}
-                if QA_FINDINGS_TAG in tags:
-                    return {**row, "skipped": "qa-findings-card"}
-                if card.get("parent_card") and card["parent_card"] in planned_ids:
-                    return {**row, "skipped": "parent-is-planned", "detail": card["parent_card"]}
-                slug = card.get("plan_slug")
-                if slug:
-                    if slug not in plan_cache:
-                        plan_cache[slug] = await platform.plan(slug)
-                    p = plan_cache[slug]
-                    if (p and p.get("status") == "active"
-                            and p.get("follow_up_workflow_slug") == PLANNED_PLAN_MOTION_WORKFLOW):
-                        return {**row, "skipped": "plan-pulls-its-own-cards", "detail": slug}
-                q = questions.get(_norm_id(page_id))
-                if q:
-                    return {**row, "skipped": "pending-ask-human",
-                            "detail": f"{q.get('id')} by {q.get('agent_slug')}"}
-                props = await asyncio.to_thread(board.properties, page_id, ["SweepBlock"])
-                parked = human_judged_block(props.get("SweepBlock"))
-                if parked:
-                    return {**row, "skipped": "human-judged-block", "detail": parked[:200]}
-                if _held(page_id):
-                    return {**row, "skipped": "size-hold", "reasons": _held(page_id).get("reasons")}
-                return {**row, "decision": "would-pull", "child_ids": list(card.get("child_cards") or [])}
+                skip = await _parent_skip(board, platform, card, questions=questions,
+                                          plan_cache=plan_cache,
+                                          planned_ids=None if continuing else planned_ids)
+                if skip:
+                    return {**row, **skip}
+                if not continuing and _held(pid):
+                    return {**row, "skipped": "size-hold", "reasons": _held(pid).get("reasons")}
+                return {**row, "decision": "would-continue" if continuing else "would-pull",
+                        "child_ids": list(card.get("child_cards") or [])}
             except Exception as exc:
                 return {**row, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
 
-    rows = list(await asyncio.gather(*(_evaluate(c) for c in planned)))
-
-    async def _child_plan(row: dict) -> None:
-        ids = row.pop("child_ids", [])
-        row["children"] = len(ids)
-        if not ids:
-            row.update(dispatch=None, no_dispatch="no children: pulled, the Project Manager routes it")
-            return
-        async with sem:
-            kids = await asyncio.gather(
-                *(asyncio.to_thread(board.card, i, with_content=False) for i in ids),
-                return_exceptions=True)
-        by_id = {}
-        for i, k in zip(ids, kids):
-            if isinstance(k, dict):
-                by_id[i] = {**k, "page_id": k.get("page_id") or i}
-            else:
-                warnings.append(f"child {i} unreadable: {str(k)[:120]}")
-        if len(by_id) < len(ids):
-            row.update(dispatch=None, no_dispatch="a child could not be read: no dispatch picked (fails closed)")
-            return
-        order, rule = order_children(ids, by_id)
-        row["child_order_rule"] = rule
-        row["child_status"] = {s: sum(1 for i in order if _status_key(by_id[i]) == s)
-                               for s in sorted({_status_key(by_id[i]) for i in order})}
-        if all(_status_key(by_id[i]) in _TERMINAL_CHILD for i in order):
-            row.update(dispatch=None, no_dispatch="all children terminal: pulled, the Project Manager closes it")
-            return
-        # one child in flight per parent; a child parked on a human does not count
-        for i in order:
-            c = by_id[i]
-            if _status_key(c) in _IN_MOTION_CHILD:
-                props = await asyncio.to_thread(board.properties, i, ["SweepBlock"])
-                if not human_judged_block(props.get("SweepBlock")):
-                    row.update(dispatch=None, no_dispatch=f"child in flight: {c.get('title')}",
-                               in_flight_child=i)
-                    return
-        for i in order:
-            c = by_id[i]
-            if _status_key(c) not in _OPEN_CHILD:
-                continue
-            if PLANNED_DECISION_TAG in _card_tags(c):
-                continue
-            if _held(i):
-                continue
-            latest = await platform.latest_run(i)
-            if latest and latest.get("status") in ACTIVE_RUN_STATUSES:
-                row.update(dispatch=None, no_dispatch=f"child has a run in flight: {c.get('title')}",
-                           in_flight_child=i)
-                return
-            agent = (c.get("agent_slug") or "").strip() or default_coder
-            row["dispatch"] = {"page_id": i, "title": c.get("title"), "status": c.get("status"),
-                               "agent_slug": agent,
-                               "agent_source": "AgentSlug" if (c.get("agent_slug") or "").strip() else "default coder"}
-            return
-        row.update(dispatch=None, no_dispatch="no open child is dispatchable (decision tag, size hold or none open)")
+    pull_rows = list(await asyncio.gather(*(_evaluate(c, continuing=False) for c in planned)))
+    cont_rows = list(await asyncio.gather(*(_evaluate(c, continuing=True) for c in in_progress)))
+    rows = pull_rows + cont_rows
 
     if incomplete:  # eligibility is unknown, so no recommendation: never a false "pull"
         for r in rows:
-            if r.get("decision") == "would-pull":
+            if r.get("decision") in ("would-pull", "would-continue"):
                 r.pop("child_ids", None)
                 r.update(decision="withheld",
                          withheld="eligibility data incomplete: " + ", ".join(incomplete))
-    pulled = [r for r in rows if r.get("decision") == "would-pull"]
+    eligible = [r for r in rows if r.get("decision") in ("would-pull", "would-continue")]
 
     async def _child_plan_safe(r: dict) -> None:
+        ids = r.pop("child_ids", [])
         try:
-            await _child_plan(r)
+            r.update(await _pick_child(board, platform, ids, held=_held, default_coder=default_coder,
+                                       sem=sem, warnings=warnings))
         except Exception as exc:  # one failed lookup withholds that row only
-            r.pop("child_ids", None)
             r.update(dispatch=None, error=f"child lookup failed: {type(exc).__name__}: {str(exc)[:200]}",
                      no_dispatch="child lookup failed: no dispatch recommended")
 
-    await asyncio.gather(*(_child_plan_safe(r) for r in pulled))
+    await asyncio.gather(*(_child_plan_safe(r) for r in eligible))
 
+    block = (f"WIP brake: {wip.get('reason')}" if wip["blocked"]
+             else f"token budget: {budget.get('reason')}" if budget["blocked"] else None)
     pulls = dispatches = 0
-    for r in rows:
-        if r.get("decision") != "would-pull":
+    # continuation first: finish what is already started, then spend what is left on new pulls
+    for r in (x for x in cont_rows if x.get("decision") == "would-continue"):
+        r["this_tick"] = False
+        if r.get("error") or not r.get("dispatch"):
             continue
+        if block:
+            r["held_back"] = block
+        elif dispatches >= max_dispatches:
+            r["held_back"] = "dispatch cap for this tick"
+        else:
+            dispatches += 1
+            r["this_tick"] = True
+    for r in (x for x in pull_rows if x.get("decision") == "would-pull"):
+        r["this_tick"] = False
         if r.get("error"):
-            r["this_tick"] = False
             continue
-        if wip["blocked"]:
-            r["this_tick"] = False
-            r["held_back"] = f"WIP brake: {wip.get('reason')}"
+        if block:
+            r["held_back"] = block
         elif pulls >= max_parents:
-            r["this_tick"] = False
             r["held_back"] = "parent cap for this tick"
+        elif r.get("dispatch") and dispatches >= max_dispatches:
+            r["held_back"] = "dispatch cap for this tick"  # not pulled: it would sit with no motion
         else:
             pulls += 1
             r["this_tick"] = True
             if r.get("dispatch"):
-                if dispatches >= max_dispatches:
-                    r["held_back"] = "dispatch cap for this tick"
-                else:
-                    dispatches += 1
+                dispatches += 1
+
+    if live:
+        await _execute_intake(board, platform, rows=[r for r in cont_rows + pull_rows if r.get("this_tick")],
+                              slug=iteration_plan_slug, iteration_id=iteration_id, now=now,
+                              default_target_slug=default_target_slug,
+                              read_coder_setting=read_coder_setting, warnings=warnings, out=out)
+
     out["results"] = rows
     out["tick"] = {"would_pull": pulls, "would_dispatch": dispatches,
-                   "eligible": len(pulled), "skipped": sum(1 for r in rows if r.get("skipped")),
+                   "eligible": sum(1 for r in eligible if r["kind"] == "pull"),
+                   "skipped": sum(1 for r in rows if r.get("skipped")),
                    "withheld": sum(1 for r in rows if r.get("decision") == "withheld"),
                    "errors": sum(1 for r in rows if r.get("error"))}
+    if live:
+        done = [r.get("executed") or {} for r in rows]
+        out["tick"].update(pulled=sum(1 for e in done if e.get("moved")),
+                           dispatched=sum(1 for e in done if e.get("dispatched")),
+                           errors=sum(1 for r in rows if r.get("error") or (r.get("executed") or {}).get("error")
+                                      or (r.get("executed") or {}).get("dispatch_failed")))
     if warnings:
         out["warnings"] = warnings
     return out
+
+
+async def _execute_intake(board: BoardClient, platform, *, rows: list[dict], slug: str, iteration_id: str,
+                          now: datetime, default_target_slug: str,
+                          read_coder_setting: Callable[[], object] | None,
+                          warnings: list[str], out: dict) -> None:
+    """The writes of one live tick, sequential on purpose (the dispatch claim and the
+    manifest fence are per card, and the ledger check below needs the previous result).
+
+    Stops all further writes for the tick when the ledger cannot show intake's own
+    dispatch: without that the 24h budget would be blind, and spending past an unmeasurable
+    budget is worse than doing one dispatch per tick."""
+    stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ledger_checked = False
+    for r in rows:
+        ex: dict = {}
+        r["executed"] = ex
+        try:
+            if out.get("ledger_blind"):
+                ex["skipped"] = "ledger-blind: no more writes this tick"
+                continue
+            dispatch = r.get("dispatch")
+            note = (f"dispatching child {dispatch.get('title')!r} to {dispatch.get('agent_slug')}"
+                    if dispatch else r.get("no_dispatch") or "no child to dispatch")
+            annotations: list[dict] = []
+            if r["kind"] == "pull":
+                await asyncio.to_thread(board.move, r["page_id"], "running")
+                ex["moved"] = "In Progress"
+                try:
+                    current = (await asyncio.to_thread(board.properties, r["page_id"], ["PlanSlug"])
+                               ).get("PlanSlug")
+                    if str(current or "").strip():
+                        ex["plan_slug_kept"] = str(current).strip()
+                    else:
+                        await asyncio.to_thread(board.set_property, r["page_id"], "PlanSlug", slug)
+                        ex["plan_slug_stamped"] = slug
+                except BoardUnavailable as exc:  # unreadable means do not overwrite
+                    ex["plan_slug_error"] = str(exc)[:200]
+                try:
+                    await asyncio.to_thread(
+                        board.add_comment, r["page_id"],
+                        f"Kanban Motion intake ({slug} iteration {iteration_id}, {stamp}): pulled from "
+                        f"Planned to In Progress; {note}.")
+                except BoardUnavailable as exc:
+                    ex["comment_error"] = str(exc)[:200]
+                annotations.append({"card": r["page_id"], "action": INTAKE_PULLED,
+                                    "why": f"pulled from Planned by intake; {note}"[:500]})
+            if dispatch:
+                key = "backlog" if _status_key(dispatch) == "backlog" else "planned"
+                outcome = await sweep_ready(
+                    board, platform, status=key,
+                    selected_card={"page_id": dispatch["page_id"], "status": dispatch["status"]},
+                    default_target_slug=default_target_slug, read_coder_setting=read_coder_setting)
+                res = (outcome.get("results") or [{}])[0]
+                if res.get("run_id") and not res.get("skipped"):
+                    ex["dispatched"] = {"page_id": dispatch["page_id"], "run_id": res["run_id"],
+                                        "agent_slug": res.get("agent_slug") or dispatch.get("agent_slug")}
+                    annotations.append({
+                        "card": dispatch["page_id"],
+                        "action": f"{INTAKE_DISPATCHED}-{ex['dispatched']['agent_slug']}",
+                        "why": f"intake of {r.get('title')!r}; run {res['run_id']}"[:500]})
+                else:
+                    ex["dispatch_failed"] = res.get("error") or res.get("skipped") or "no run started"
+            if annotations:
+                try:
+                    await platform.annotate(slug, iteration_id, annotations)
+                except Exception as exc:
+                    warnings.append(f"ledger annotation failed: {str(exc)[:200]}")
+                    if ex.get("dispatched"):
+                        out["ledger_blind"] = True
+                    continue
+                if ex.get("dispatched") and not ledger_checked:
+                    ledger_checked = True
+                    seen = await platform.iteration_ledger_rows(slug, iteration_id)
+                    child = ex["dispatched"]["page_id"]
+                    if not any(x.get("card") == child and str((x.get("manager") or {}).get("action") or "")
+                               .startswith(INTAKE_DISPATCHED) for x in seen):
+                        out["ledger_blind"] = True
+                        warnings.append(
+                            "the iteration ledger does not show intake's own dispatch, so the 24h token "
+                            "budget cannot be measured: no more writes this tick")
+        except Exception as exc:  # per row: one bad card never ends the tick
+            log.warning("planned intake: card %s failed", r.get("page_id"), exc_info=True)
+            ex["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
