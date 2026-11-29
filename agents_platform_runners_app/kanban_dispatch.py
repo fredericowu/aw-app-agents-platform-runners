@@ -884,7 +884,9 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     """
     started = asyncio.get_running_loop().time()  # the route's 24s clock starts with this task
     annotator = await _open_annotator(platform, plan_slug) if plan_slug and not dry_run else None
-    attention = await asyncio.to_thread(board.need_attention, limit=limit, reping=True)
+    # A dry run must not send the human reminder or stamp LastHumanPingAt/HumanPingCount, and
+    # the gate does both when reping is true. Live calls keep reping on (the cadence).
+    attention = await asyncio.to_thread(board.need_attention, limit=limit, reping=not dry_run)
     cards = attention.get("cards") if isinstance(attention, dict) else None
     cards = cards if isinstance(cards, list) else []
     results: list[dict] = []
@@ -902,6 +904,17 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     lookup = asyncio.ensure_future(_fetch_questions()) if cards else None
     sem = asyncio.Semaphore(ATTENTION_CONCURRENCY)
     holds_cell: dict = {}
+
+    async def _read_dry_holds() -> tuple[dict, str | None, str | None]:
+        # Dry run only: the READ-ONLY hold list (never card_size, which records a hold).
+        try:
+            info = await asyncio.wait_for(platform.size_holds(), ATTENTION_QUESTIONS_TIMEOUT_S)
+            return (info["holds"] if info.get("mode") == "enforce" else {}), info.get("mode"), None
+        except Exception as exc:
+            log.warning("attention sweep: size hold list read failed", exc_info=True)
+            return {}, None, (str(exc) or type(exc).__name__)[:200]
+
+    dry_holds = asyncio.ensure_future(_read_dry_holds()) if dry_run and cards else None
 
     async def _one(summary: dict) -> dict:
         page_id = summary.get("page_id") or ""
@@ -931,6 +944,10 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                     build_driver_input(card, summary, intake_live=intake_live),
                     default_target_slug=default_target_slug)
                 if dry_run:
+                    holds, _mode, _err = await dry_holds
+                    hold = holds.get(_norm_id(page_id))
+                    if hold is not None:
+                        return {**row, "skipped": "size-hold", "reasons": hold.get("reasons")}
                     return {**row, "would_dispatch": path, "target_slug": payload["target_slug"]}
                 held = await size_hold(platform, page_id)
                 if held is not None:
@@ -960,6 +977,12 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
         _, questions_error = await lookup
         if questions_error:
             out["human_questions"] = questions_error
+    if dry_holds:
+        _, holds_mode, holds_error = await dry_holds
+        out["size_holds"] = {"mode": holds_mode, **({"error": holds_error} if holds_error else {})}
+    if dry_run:
+        out["reping"] = False
+        out["intake_live"] = intake_live
     if annotator:
         out["annotation"] = await annotator.write_final(results, summaries, limit=limit)
     elif plan_slug and not dry_run:

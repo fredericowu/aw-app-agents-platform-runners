@@ -95,6 +95,9 @@ class WorkLoopContext:
     max_cards: int = deploy_reconcile.DEFAULT_MAX_CARDS
     reping: bool = True
     platform: "kanban_dispatch.PlatformClient | None" = None
+    # Echoed by the attention_dry_run door; the MCP process has no workspace settings, so the
+    # caller states what the live route would use (setting planned_intake_live).
+    intake_live: bool = False
 
 
 # ── deploy loop ──────────────────────────────────────────────────────────
@@ -364,11 +367,25 @@ async def _planned_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dict], list[d
     return result, [], []
 
 
+async def _attention_dry_run_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dict], list[dict]]":
+    """Thin wrap of ``sweep_attention``. ALWAYS a dry run, whatever ``ctx.dry_run`` says, and
+    awaits the FULL per-card result (unlike the sweep-attention route, which answers pending
+    after 24s). The dry run reads the gate with reping off and writes nothing. The existing
+    ``attention`` loop is untouched."""
+    if ctx.platform is None:
+        return ({"error": "attention_dry_run loop requires a platform client — not wired by this caller"},
+                [], [])
+    result = await kanban_dispatch.sweep_attention(
+        ctx.board, ctx.platform, limit=ctx.limit, dry_run=True, intake_live=ctx.intake_live)
+    return result, [], []
+
+
 LOOP_FUNCS: "dict[str, Callable[[WorkLoopContext], Awaitable[tuple[dict, list[dict], list[dict]]]]]" = {
     "deploy": _deploy_loop,
     "attention": _attention_loop,
     "ready": _ready_loop,
     "planned": _planned_loop,
+    "attention_dry_run": _attention_dry_run_loop,
 }
 
 
