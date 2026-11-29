@@ -1054,6 +1054,8 @@ async def _list_tools() -> list[Tool]:
                                            "description": "Deploy-loop max cards per status when scanning the lane."},
                               "intake_live": {"type": "boolean", "default": False,
                                              "description": "attention_dry_run only: the planned_intake_live workspace setting to assume (epic-managed rows depend on it). Echoed in the report."},
+                              "selection": {"type": "string", "enum": ["gate", "dossier"], "default": "gate",
+                                           "description": "attention_dry_run only: where candidates come from. gate = today's cadence; dossier = AP-MT stale-card facts (opt-in, read-only). Echoed in the report."},
                               "reping": {"type": "boolean", "default": True,
                                         "description": "Re-ping a Need Human card whose last human ping is >=12h old. Defaults true here (unlike the old list_kanban_cards_need_attention, which defaults false) — work_loop IS the keep-things-in-motion entry point."},
                               "dry_run": {"type": "boolean", "default": False,
@@ -1540,7 +1542,9 @@ async def _list_tools() -> list[Tool]:
                               "facts_only": {"type": "boolean",
                                   "description": "With card_id or filter_stale: return only computed facts per card (open_pr, pr_merged, checks_failing, merged_checks_failing, unresolved_threads incl. merged PRs, tag_gaps, pr_heads, hours_since_last_run, ask_human, card block with LastSweptAt/SweepBlock/UnblockProbe/QAStatus/priority/finding key/child count). No run list, PR rows or thread excerpts: a few K tokens per card."},
                               "exclude_agents": {"type": "string",
-                                  "description": "Comma list of agent slugs left out of idle time. Default manager in stale/facts_only mode; pass an empty string to count every run."},
+                                  "description": "Comma list of agent slugs left out of last-run and idle time (never of in-flight). Default manager in stale/facts_only mode; pass an empty string to count every run."},
+                              "exclude_run_id": {"type": "string",
+                                  "description": "The caller's own run id: left out of the in-flight facts only (exclude_agents never affects in-flight). Forward it when your own run is on the card."},
                               "honor_stamp": {"type": "boolean",
                                   "description": "Stale mode: hide cards whose LastSweptAt is newer than their latest run/ask_human fact (a human comment after the stamp brings them back). Default true."},
                               "stamp_ttl_hours": {"type": "number",
@@ -3882,7 +3886,9 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
                 board=_board_client(), list_runs=_list_runs, now=time.time(),
                 dry_run=dry_run, page_id=page_id, limit=limit, max_cards=max_cards,
                 reping=reping, platform=kanban_dispatch.PlatformClient(c, BASE),
-                intake_live=bool(args.get("intake_live")))
+                intake_live=bool(args.get("intake_live")),
+                selection=str(args.get("selection") or "gate"),
+                run_id=_caller_run_id(args))
             # run_work_loop never raises BoardUnavailable itself — every loop
             # catches it internally and reports it in `errors` (code-review
             # finding, PR #36: a try/except here around this call was dead
@@ -4121,6 +4127,8 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             for key in ("repo", "workflow", "ci_since"):
                 if str(args.get(key) or "").strip():
                     params[key] = str(args[key]).strip()
+            if str(args.get("exclude_run_id") or "").strip():
+                params["exclude_run_id"] = str(args["exclude_run_id"]).strip()
             # "" is meaningful (count every run), so forward it, trimmed, when passed as a string
             if isinstance(args.get("exclude_agents"), str):
                 params["exclude_agents"] = args["exclude_agents"].strip()

@@ -98,6 +98,10 @@ class WorkLoopContext:
     # Echoed by the attention_dry_run door; the MCP process has no workspace settings, so the
     # caller states what the live route would use (setting planned_intake_live).
     intake_live: bool = False
+    # attention_dry_run only: candidate selection ("gate" today's cadence, "dossier") and the
+    # caller's own run id, left out of the dossier's in-flight facts when known.
+    selection: str = "gate"
+    run_id: str | None = None
 
 
 # ── deploy loop ──────────────────────────────────────────────────────────
@@ -388,11 +392,15 @@ async def _attention_dry_run_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dic
     if ctx.platform is None:
         return ({"error": "attention_dry_run loop requires a platform client — not wired by this caller"},
                 [], [])
+    if ctx.selection == "dossier" and ctx.page_id:
+        return ({"error": "attention_dry_run with selection=dossier reads the whole board; "
+                          "page_id is not supported"}, [], [])
     board = ctx.board
     if ctx.page_id:  # same single-card sourcing as the attention loop; reping is never used
         board = _SingleCardBoard(ctx.board, ctx.page_id)
     result = await kanban_dispatch.sweep_attention(
-        board, ctx.platform, limit=ctx.limit, dry_run=True, intake_live=ctx.intake_live)
+        board, ctx.platform, limit=ctx.limit, dry_run=True, intake_live=ctx.intake_live,
+        selection=ctx.selection, exclude_run_id=ctx.run_id)
     return result, [], []
 
 

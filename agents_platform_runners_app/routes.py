@@ -187,6 +187,14 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         if plan_slug is not None and not (
                 isinstance(plan_slug, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", plan_slug)):
             raise HTTPException(422, "plan_slug must be a plan slug")
+        selection = data.get("selection", kanban_dispatch.SELECTION_GATE)
+        if selection not in kanban_dispatch.ATTENTION_SELECTIONS:
+            raise HTTPException(422, "selection must be one of "
+                                + ", ".join(kanban_dispatch.ATTENTION_SELECTIONS))
+        exclude_run_id = data.get("exclude_run_id")
+        if exclude_run_id is not None and not (
+                isinstance(exclude_run_id, str) and re.fullmatch(r"[A-Za-z0-9-]{1,64}", exclude_run_id.strip())):
+            raise HTTPException(422, "exclude_run_id must be a run id")
         board = kanban_dispatch.BoardClient(
             base_url=kanban_dispatch.board_base_url(prefer_loopback=True))
 
@@ -196,7 +204,8 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
                 return await kanban_dispatch.sweep_attention(
                     board, kanban_dispatch.PlatformClient(client, platform_base_mod.resolve(cfg)),
                     limit=limit, dry_run=bool(data.get("dry_run")),
-                    plan_slug=plan_slug,
+                    plan_slug=plan_slug, selection=selection,
+                    exclude_run_id=(exclude_run_id or "").strip() or None,
                     intake_live=bool(cfg.get(kanban_dispatch.PLANNED_INTAKE_LIVE_SETTING)),
                     agent_slug=data.get("agent_slug") or kanban_dispatch.ATTENTION_DRIVER_AGENT)
 
