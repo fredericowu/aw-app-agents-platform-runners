@@ -246,14 +246,24 @@ rather than filing it separately.
 ## Attach every PR you open to your Target
 
 Right after `gh pr create`, call `attach_pr_to_target(slug=<your Target slug>,
-url=<the PR URL>)`. Your own run id is recorded with the PR, and that record
-is how the Dev Team review flow wakes THIS session when a reviewer posts a
-blocking finding. Without it the only fallback is the `aw-run` label or the
-`AW-Run-Id` trailer, and that fallback is refused for any repo the tenant has
-no prior Target history on (a deliberate guard, because run ids are public on
-public repos). A PR with no attach on a first-time repo gets its findings
-dropped with `no PR->coder link`, and nobody is woken. Attaching is
-idempotent, so calling it again is harmless.
+url=<the PR URL>)` from the run that opened the PR. Your own run id is
+recorded with the PR, and that record is how the Dev Team review flow wakes
+THIS session when a reviewer posts a blocking finding. Without it the only
+fallback is the `aw-run` label or the `AW-Run-Id` trailer, and that fallback
+is refused for any repo the tenant has no prior Target history on (a
+deliberate guard, because run ids are public on public repos). A PR with no
+attach on a first-time repo gets its findings dropped with `no PR->coder
+link`, and nobody is woken.
+
+- Call it once, from the opening run only. A call from a later run on the
+  same Target and URL replaces the recorded run id, so the next review wakes
+  that later run instead of the opener.
+- Use the Target slug you were dispatched with. If you have none (a direct
+  run with no Target), create one first with `create_target` and use its
+  slug, before you open the PR. Do not pass your agent slug: it is not a
+  Target and the call returns 404.
+- If the attach call fails, say so in your report and on the card. A PR that
+  is not attached will not wake you, so a human has to relay review findings.
 
 ## Tag the PR with its dispatching run's parent
 

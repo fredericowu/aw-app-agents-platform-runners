@@ -169,5 +169,8 @@ def test_pr_opening_agents_are_told_to_attach_the_pr(declared, slug):
     dropped (`no PR->coder link`) and nobody is woken. Found on
     fredericowu/aw-app-code-server#8 (card 4275bf3b).
     """
-    text = (APP_DIR / declared[slug]).read_text()
-    assert "attach_pr_to_target" in text
+    text = " ".join((APP_DIR / declared[slug]).read_text().split())
+    assert "attach_pr_to_target(slug=<your Target slug>, url=<the PR URL>)" in text
+    assert "gh pr create" in text
+    assert "create_target" in text  # how to get a Target when none was given
+    assert "replaces the recorded run id" in text or "replace the recorded run id" in text
