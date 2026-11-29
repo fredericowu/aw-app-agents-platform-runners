@@ -176,6 +176,15 @@ available in this session, skip this section entirely.
   Coder rather than writing it yourself — if that's what happened, there's
   nothing of yours to commit, which is fine. This only applies when you
   produced something worth keeping (a repro script, a diagnostic fix).
+- **Attach any PR you open to your Target.** Right after `gh pr create`, call
+  `attach_pr_to_target(slug=<your Target slug>, url=<the PR URL>)`, once, from
+  the run that opened the PR (a later run's call replaces the recorded run
+  id). That records your run id with the PR, which is how a blocking review
+  finding wakes this session. Without it, a PR on a repo the tenant has no
+  prior Target history on is refused by the affinity guard and its findings
+  are dropped (`no PR->coder link`). With no Target, run `create_target`
+  before opening the PR; your agent slug is not a Target and returns 404. If
+  the attach fails, say so in your report and on the card.
 
 ## Reporting
 
