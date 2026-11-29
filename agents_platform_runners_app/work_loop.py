@@ -367,6 +367,19 @@ async def _planned_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dict], list[d
     return result, [], []
 
 
+class _SingleCardBoard:
+    """Board view whose attention gate is the one named card; everything else delegates."""
+
+    def __init__(self, board, page_id: str) -> None:
+        self._board, self._page_id = board, page_id
+
+    def need_attention(self, *, limit, reping):
+        return _single_card_attention_source(self._board, self._page_id)
+
+    def __getattr__(self, name):
+        return getattr(self._board, name)
+
+
 async def _attention_dry_run_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dict], list[dict]]":
     """Thin wrap of ``sweep_attention``. ALWAYS a dry run, whatever ``ctx.dry_run`` says, and
     awaits the FULL per-card result (unlike the sweep-attention route, which answers pending
@@ -375,8 +388,11 @@ async def _attention_dry_run_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dic
     if ctx.platform is None:
         return ({"error": "attention_dry_run loop requires a platform client — not wired by this caller"},
                 [], [])
+    board = ctx.board
+    if ctx.page_id:  # same single-card sourcing as the attention loop; reping is never used
+        board = _SingleCardBoard(ctx.board, ctx.page_id)
     result = await kanban_dispatch.sweep_attention(
-        ctx.board, ctx.platform, limit=ctx.limit, dry_run=True, intake_live=ctx.intake_live)
+        board, ctx.platform, limit=ctx.limit, dry_run=True, intake_live=ctx.intake_live)
     return result, [], []
 
 

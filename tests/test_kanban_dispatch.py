@@ -1058,10 +1058,13 @@ class _HoldsPlatform(_AttnPlatform):
         super().__init__()
         self.mode, self.fail, self.card_size_calls = mode, fail, 0
 
+    capped = False
+
     async def size_holds(self):
         if self.fail:
             raise RuntimeError("holds down")
-        return {"mode": self.mode, "holds": {"held": {"card_id": "held", "reasons": ["too big"]}}}
+        return {"mode": self.mode, "capped": self.capped,
+                "holds": {"held": {"card_id": "held", "reasons": ["too big"]}}}
 
     async def card_size(self, page_id):  # records a hold: a dry run must never call it
         self.card_size_calls += 1
@@ -1084,6 +1087,25 @@ def test_attention_dry_run_size_hold_list_unreadable_is_reported_not_guessed():
     out = asyncio.run(kd.sweep_attention(_AttnBoard([{"page_id": "held"}]), _HoldsPlatform(fail=True),
                                          dry_run=True))
     assert out["results"][0]["would_dispatch"] and out["size_holds"]["error"] == "holds down"
+
+
+def test_attention_dry_run_miss_is_unknown_when_hold_list_is_capped():
+    plat = _HoldsPlatform()
+    plat.capped = True
+    out = asyncio.run(kd.sweep_attention(_AttnBoard([{"page_id": "a"}]), plat, dry_run=True))
+    assert out["results"][0]["size_hold"] == "unknown" and out["size_holds"]["capped"] is True
+
+
+def test_size_holds_flags_a_list_at_the_cap():
+    class R:
+        status_code = 200
+        def json(self):
+            return {"mode": "enforce", "holds": [{"card_id": str(i)} for i in range(kd.SIZE_HOLDS_LIST_CAP)]}
+    class C:
+        async def get(self, *_a, **_k):
+            return R()
+    info = asyncio.run(kd.PlatformClient(C(), "http://x").size_holds())
+    assert info["capped"] is True
 
 
 def test_attention_dry_run_ignores_holds_when_not_enforcing():
