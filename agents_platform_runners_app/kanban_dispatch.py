@@ -203,8 +203,12 @@ class BoardClient:
                 f"Could not read {DEFAULT_CODER_SETTING} in workspace {_this_workspace()!r}: {exc}"
             ) from exc
 
-    def ready_cards(self, status: str = "ready", limit: int = 50) -> list[dict]:
-        query = urllib.parse.urlencode({"status": status, "limit": limit})
+    def ready_cards(self, status: str = "ready", limit: int = 50,
+                    plan_slug: str | None = None) -> list[dict]:
+        params = {"status": status, "limit": limit}
+        if plan_slug:
+            params["plan_slug"] = plan_slug  # server-side: filter BEFORE the page limit
+        query = urllib.parse.urlencode(params)
         body = self._request("GET", f"{NOTION_PREFIX}/kanban/cards?{query}")
         if isinstance(body, dict) and body.get("ok") is False:
             raise BoardUnavailable(body.get("error") or "board refused the card query")
@@ -1311,6 +1315,7 @@ def order_children(child_ids: list[str], by_id: dict[str, dict]) -> tuple[list[s
 
 async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
                         dry_run: bool = True, plan_slug: str | None = None,
+                        page_id: str | None = None,
                         limit: int = PLANNED_LIST_LIMIT,
                         wip_threshold: int = PLANNED_WIP_THRESHOLD,
                         max_parents: int = PLANNED_MAX_PARENTS_PER_TICK,
@@ -1350,13 +1355,18 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
             "token_budget_check": "not evaluated in KM1 (needs the live iteration ledger)"}
     out: dict = {"dry_run": True, "plan_slug": plan_slug, "wip": wip, "caps": caps}
 
-    planned = await asyncio.to_thread(board.ready_cards, "planned", limit)
-    if plan_slug:
-        planned = [c for c in planned if c.get("plan_slug") == plan_slug]
+    planned = await asyncio.to_thread(board.ready_cards, "planned", limit, plan_slug or None)
     out["scanned"] = len(planned)
     out["list_truncated"] = len(planned) >= limit
+    if page_id:  # card scope: evaluate only this card (parent-is-planned still sees the full list)
+        planned_ids_all = {c.get("page_id") for c in planned}
+        out["page_id"] = page_id
+        planned_scope = [c for c in planned if _norm_id(c.get("page_id")) == _norm_id(page_id)]
+    else:
+        planned_ids_all, planned_scope = None, planned
+    planned = planned_scope
     planned = sorted(planned, key=_planned_sort_key)
-    planned_ids = {c.get("page_id") for c in planned}
+    planned_ids = planned_ids_all if planned_ids_all is not None else {c.get("page_id") for c in planned}
 
     warnings: list[str] = []
 
@@ -1367,8 +1377,15 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
             warnings.append(f"{what}: {str(exc)[:200]}")
             return default
 
-    questions = await _safe(platform.pending_questions(), "pending ask_human questions unreadable", {})
-    holds_info = await _safe(platform.size_holds(), "size hold list unreadable", {"mode": None, "holds": {}})
+    incomplete: list[str] = []
+    questions = await _safe(platform.pending_questions(), "pending ask_human questions unreadable", None)
+    if questions is None:
+        questions = {}
+        incomplete.append("pending ask_human questions")
+    holds_info = await _safe(platform.size_holds(), "size hold list unreadable", None)
+    if holds_info is None:
+        holds_info = {"mode": None, "holds": {}}
+        incomplete.append("size hold list")
     holds, hold_mode = holds_info["holds"], holds_info.get("mode")
     out["size_hold_mode"] = hold_mode
     plan_cache: dict[str, dict | None] = {}
@@ -1476,12 +1493,30 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
             return
         row.update(dispatch=None, no_dispatch="no open child is dispatchable (decision tag, size hold or none open)")
 
+    if incomplete:  # eligibility is unknown, so no recommendation: never a false "pull"
+        for r in rows:
+            if r.get("decision") == "would-pull":
+                r.pop("child_ids", None)
+                r.update(decision="withheld",
+                         withheld="eligibility data incomplete: " + ", ".join(incomplete))
     pulled = [r for r in rows if r.get("decision") == "would-pull"]
-    await asyncio.gather(*(_child_plan(r) for r in pulled))
+
+    async def _child_plan_safe(r: dict) -> None:
+        try:
+            await _child_plan(r)
+        except Exception as exc:  # one failed lookup withholds that row only
+            r.pop("child_ids", None)
+            r.update(dispatch=None, error=f"child lookup failed: {type(exc).__name__}: {str(exc)[:200]}",
+                     no_dispatch="child lookup failed: no dispatch recommended")
+
+    await asyncio.gather(*(_child_plan_safe(r) for r in pulled))
 
     pulls = dispatches = 0
     for r in rows:
         if r.get("decision") != "would-pull":
+            continue
+        if r.get("error"):
+            r["this_tick"] = False
             continue
         if wip["blocked"]:
             r["this_tick"] = False
@@ -1500,6 +1535,7 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
     out["results"] = rows
     out["tick"] = {"would_pull": pulls, "would_dispatch": dispatches,
                    "eligible": len(pulled), "skipped": sum(1 for r in rows if r.get("skipped")),
+                   "withheld": sum(1 for r in rows if r.get("decision") == "withheld"),
                    "errors": sum(1 for r in rows if r.get("error"))}
     if warnings:
         out["warnings"] = warnings

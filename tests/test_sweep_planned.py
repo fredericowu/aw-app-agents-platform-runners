@@ -28,9 +28,10 @@ class Board:
             raise self.lanes
         return self.lanes
 
-    def ready_cards(self, status, limit):
+    def ready_cards(self, status, limit, plan_slug=None):
         assert status == "planned"
-        return list(self.planned)
+        self.asked_plan_slug = plan_slug
+        return [c for c in self.planned if not plan_slug or c.get("plan_slug") == plan_slug]
 
     def card(self, pid, with_content=True):
         return self.cards[pid]
@@ -48,14 +49,26 @@ class Board:
 
 class Platform:
     def __init__(self, questions=None, holds=None, hold_mode="enforce", plans=None, runs=None):
-        self.questions, self.holds, self.hold_mode = {kd._norm_id(k): v for k, v in (questions or {}).items()}, holds or {}, hold_mode
+        self.questions = (questions if isinstance(questions, Exception)
+                          else {kd._norm_id(k): v for k, v in (questions or {}).items()})
+        self.holds, self.hold_mode = holds or {}, hold_mode
         self.plans, self.runs = plans or {}, runs or {}
         self.prechecked = []
 
-    async def pending_questions(self): return self.questions
-    async def size_holds(self): return {"mode": self.hold_mode, "holds": {kd._norm_id(k): v for k, v in self.holds.items()}}
+    async def pending_questions(self):
+        if isinstance(self.questions, Exception):
+            raise self.questions
+        return self.questions
+    async def size_holds(self):
+        if self.hold_mode == "boom":
+            raise RuntimeError("503")
+        return {"mode": self.hold_mode, "holds": {kd._norm_id(k): v for k, v in self.holds.items()}}
     async def plan(self, slug): return self.plans.get(slug)
-    async def latest_run(self, pid): return self.runs.get(pid)
+    async def latest_run(self, pid):
+        r = self.runs.get(pid)
+        if isinstance(r, Exception):
+            raise r
+        return r
     async def card_size(self, pid): self.prechecked.append(pid); raise AssertionError("precheck writes")
 
 
@@ -192,3 +205,30 @@ def test_no_board_writes():
     b = Board([card("P", children=["a"]), card("N", tags=["decision"])], [card("a", status="Backlog")])
     run(b, Platform())
     assert b.writes == []
+
+
+def test_plan_filter_is_passed_to_the_board_not_applied_after_the_page_limit():
+    b = Board([card("A", plan="x"), card("B", plan="y")])
+    res = run(b, Platform(), plan_slug="x")
+    assert b.asked_plan_slug == "x" and [r["page_id"] for r in res["results"]] == ["A"]
+
+
+def test_page_id_scopes_to_one_card():
+    b = Board([card("A"), card("B")])
+    res = run(b, Platform(), page_id="B")
+    assert [r["page_id"] for r in res["results"]] == ["B"] and res["tick"]["would_pull"] == 1
+
+
+def test_failed_child_lookup_only_withholds_that_row():
+    ps = [card("P1", children=["a"]), card("P2", created="2026-11-21T00:00:00.000Z", children=["b"])]
+    kids = [card("a", status="Backlog"), card("b", status="Backlog")]
+    res = run(Board(ps, kids), Platform(runs={"a": RuntimeError("HTTP 503")}), max_parents=3)
+    assert "child lookup failed" in row(res, "P1")["error"] and row(res, "P1")["dispatch"] is None
+    assert row(res, "P2")["dispatch"]["page_id"] == "b"
+
+
+def test_incomplete_eligibility_data_withholds_every_pull():
+    res = run(Board([card("A")]), Platform(questions=RuntimeError("truncated at 500")))
+    assert row(res, "A")["decision"] == "withheld" and res["tick"]["would_pull"] == 0
+    res = run(Board([card("A")]), Platform(hold_mode="boom"))
+    assert row(res, "A")["decision"] == "withheld" and res["tick"]["would_pull"] == 0

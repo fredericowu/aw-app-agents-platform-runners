@@ -506,9 +506,21 @@ def test_planned_loop_is_known_and_always_dry_run(monkeypatch):
 
     monkeypatch.setattr(wl.kanban_dispatch, "sweep_planned", fake)
     result = _run(_ctx(FakeBoard(), dry_run=False, platform=object()), ["planned"])
-    assert seen == {"dry_run": True}
+    assert seen == {"dry_run": True, "page_id": None}
     assert "planned" in result and result["loops_skipped"] == []
     assert result["actions_taken"] == []
+
+
+def test_planned_loop_passes_card_scope(monkeypatch):
+    seen = {}
+
+    async def fake(board, platform, **kw):
+        seen.update(kw)
+        return {"dry_run": True, "results": []}
+
+    monkeypatch.setattr(wl.kanban_dispatch, "sweep_planned", fake)
+    _run(_ctx(FakeBoard(), page_id="abc", platform=object()), ["planned"])
+    assert seen["page_id"] == "abc"
 
 
 def test_planned_loop_without_platform_reports_instead_of_guessing():

@@ -359,7 +359,8 @@ async def _planned_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dict], list[d
     if ctx.platform is None:
         return ({"error": "planned loop requires a platform client — not wired by this caller"},
                 [], [])
-    result = await kanban_dispatch.sweep_planned(ctx.board, ctx.platform, dry_run=True)
+    result = await kanban_dispatch.sweep_planned(
+        ctx.board, ctx.platform, dry_run=True, page_id=ctx.page_id)
     return result, [], []
 
 
