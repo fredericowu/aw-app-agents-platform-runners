@@ -2090,14 +2090,18 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
     # too: "ran, nothing to consider" differs from "never wrote"). Live acts only on rows the
     # ledger accepted.
     mode = "live" if live else "dry_run"
-    ledger: dict = {"iteration_id": iteration_id, "mode": mode, "recorded": False,
-                    "accepted": 0, "duplicates": 0, "error": ledger_error}
+    # One id per call: the ledger's rules (first write per card wins, mode, one outcome per card)
+    # are scoped to this tick, so a preview and a live tick, or two live ticks, can share an
+    # iteration. Sent on the evaluated write and on every outcome write.
+    tick_id = f"tick-{uuid.uuid4().hex[:16]}"
+    ledger: dict = {"iteration_id": iteration_id, "tick_id": tick_id, "mode": mode,
+                    "recorded": False, "accepted": 0, "duplicates": 0, "error": ledger_error}
     out["ledger"] = ledger
     accepted: set[str] | None = None
     if iteration_id and iteration_plan_slug:
         try:
             resp = await platform.record_intake(iteration_plan_slug, iteration_id, {
-                "phase": "evaluated", "mode": mode, "source": "planned-intake",
+                "phase": "evaluated", "mode": mode, "tick_id": tick_id, "source": "planned-intake",
                 "tick": {"wip": wip, "budget": budget, "caps": caps, "scanned": out["scanned"],
                          "list_truncated": out["list_truncated"],
                          "in_progress_parents_scanned": out["in_progress_parents_scanned"],
@@ -2239,7 +2243,12 @@ async def _execute_intake(board: BoardClient, platform, *, rows: list[dict], slu
             # This row's outcome, right after its actions (also for a row skipped by a brake). A
             # failed write is retried once, then the tick stops writing.
             if not out.get("ledger_blind"):
-                payload = {"phase": "executed", "mode": "live", "card": r["page_id"], "executed": ex}
+                # The same payload on both attempts: an identical replay is acknowledged by the
+                # ledger, so a lost response does not read as a missing outcome. ``ex`` carries
+                # no timestamp on purpose.
+                payload = {"phase": "executed", "mode": "live",
+                           "tick_id": (out.get("ledger") or {}).get("tick_id"),
+                           "card": r["page_id"], "executed": ex}
                 for attempt in (1, 2):
                     try:
                         await platform.record_intake(slug, iteration_id, payload)

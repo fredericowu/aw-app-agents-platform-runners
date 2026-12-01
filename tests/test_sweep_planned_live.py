@@ -82,11 +82,15 @@ class Board:
 
 
 class Platform:
-    """Fakes the AP-MT intake door: first evaluated write per card wins, executed is write-once."""
+    """Fakes the AP-MT intake door (design v2): the rules are per tick_id. First evaluated write
+    per card in a tick wins; one outcome per card per tick, an identical replay is acknowledged."""
 
-    def __init__(self, *, running=(IT, []), dispatch_error="", intake_error=None, outcome_error=None):
+    def __init__(self, *, running=(IT, []), dispatch_error="", intake_error=None, outcome_error=None,
+                 reject_cards=(), drop_first_outcome_response=False):
         self.running = running
         self.dispatch_error, self.intake_error, self.outcome_error = dispatch_error, intake_error, outcome_error
+        self.reject_cards = set(reject_cards)       # cards the ledger answers as duplicates
+        self.drop_response = drop_first_outcome_response
         self.dispatched, self.intake_writes, self.rows, self.outcomes = [], [], {}, {}
 
     async def running_iteration(self, slug):
@@ -96,19 +100,31 @@ class Platform:
 
     async def record_intake(self, slug, iteration_id, payload):
         self.intake_writes.append(payload)
+        tick = payload["tick_id"]
         if payload["phase"] == "evaluated":
             if self.intake_error:
                 raise RuntimeError(self.intake_error)
             acc, dup = [], []
             for r in payload["rows"]:
-                (dup if r["card"] in self.rows else acc).append(r["card"])
-                self.rows.setdefault(r["card"], r)
+                k = (tick, r["card"])
+                (dup if k in self.rows or r["card"] in self.reject_cards else acc).append(r["card"])
+                self.rows.setdefault(k, r)
             return {"accepted": acc, "duplicates": dup, "duplicate_count": len(dup)}
         if self.outcome_error:
             raise RuntimeError(self.outcome_error)
-        assert payload["card"] not in self.outcomes
-        self.outcomes[payload["card"]] = payload["executed"]
-        return {}
+        k = (tick, payload["card"])
+        if k in self.outcomes:
+            if self.outcomes[k] != payload["executed"]:
+                raise RuntimeError("HTTP 409 different outcome")
+            return {"replayed": True}
+        self.outcomes[k] = payload["executed"]
+        if self.drop_response:                      # applied on the server, response lost
+            self.drop_response = False
+            raise RuntimeError("connection reset")
+        return {"replayed": False}
+
+    def outcome(self, card):
+        return next(v for (t, c), v in self.outcomes.items() if c == card)
 
     async def pending_questions(self): return {}
     async def size_holds(self): return {"mode": "enforce", "holds": {}}
@@ -181,10 +197,11 @@ def test_pull_moves_stamps_comments_and_dispatches_the_child_through_sweep_ready
     assert res["tick"]["pulled"] == 1 and res["tick"]["dispatched"] == 1
     assert row(res, "P")["executed"]["dispatched"]["run_id"] == "run-1"
     # acceptance 2: one row with the pull AND the dispatch, child, parent, route, run id
-    assert p.outcomes["P"]["moved"] == "In Progress"
-    assert p.outcomes["P"]["dispatched"] == {"child": "Pc0", "parent": "P", "route": "architect",
+    assert p.outcome("P")["moved"] == "In Progress"
+    assert p.outcome("P")["dispatched"] == {"child": "Pc0", "parent": "P", "route": "architect",
                                              "run_id": "run-1"}
-    assert p.rows["P"]["predicted"]["child"] == "Pc0" and p.rows["P"]["this_tick"] is True
+    stored = p.rows[(res["ledger"]["tick_id"], "P")]
+    assert stored["predicted"]["child"] == "Pc0" and stored["this_tick"] is True
     assert res["ledger"]["recorded"] is True and res["ledger"]["accepted"] == 1
 
 
@@ -371,11 +388,10 @@ def test_evaluated_write_refused_means_zero_board_writes_and_ledger_blind():
 
 def test_a_card_the_ledger_already_holds_is_not_acted_on_twice():
     a, ka = epic(pid="A")
-    b, p = Board([a], ka), Platform()
-    p.rows["A"] = {"card": "A"}       # evaluated earlier in this iteration
+    b, p = Board([a], ka), Platform(reject_cards={"A"})   # the ledger answers A as a duplicate
     res = live(b, p)
     assert res["ledger"]["duplicates"] == 1 and b.writes == [] and p.dispatched == []
-    assert "already evaluated" in row(res, "A")["executed"]["skipped"]
+    assert "not accepted" in row(res, "A")["executed"]["skipped"]
 
 
 def test_a_failed_outcome_write_is_retried_once_then_the_tick_stops_writing():
@@ -392,13 +408,61 @@ def test_dispatch_failure_and_unwritable_journal_land_on_the_row(monkeypatch):
     a, ka = epic(pid="A")
     b, p = Board([a], ka), Platform(dispatch_error="boom")
     res = live(b, p)                  # acceptance 3a
-    assert p.outcomes["A"]["dispatch_failed"] and row(res, "A")["executed"]["dispatch_failed"]
+    assert p.outcome("A")["dispatch_failed"] and row(res, "A")["executed"]["dispatch_failed"]
     monkeypatch.setattr(kd, "intake_journal_add",
                         lambda *a_, **k: (_ for _ in ()).throw(OSError("disk full")))
     a2, ka2 = epic(pid="B")
     b2, p2 = Board([a2], ka2), Platform()
     live(b2, p2)                      # acceptance 3b
-    assert "unwritable" in p2.outcomes["B"]["dispatch_failed"]
+    assert "unwritable" in p2.outcome("B")["dispatch_failed"]
+
+
+def _ticks(p):
+    return {w["tick_id"] for w in p.intake_writes}
+
+
+def test_every_write_of_a_tick_carries_the_one_tick_id_the_result_reports():
+    a, ka = epic(pid="A")
+    b, p = Board([a], ka), Platform()
+    res = live(b, p)
+    assert len(_ticks(p)) == 1 and res["ledger"]["tick_id"] in _ticks(p)
+    assert [w["phase"] for w in p.intake_writes] == ["evaluated", "executed"]
+    assert len(res["ledger"]["tick_id"]) >= 8
+
+
+def test_a_lost_outcome_response_is_retried_and_the_tick_goes_on():     # check 11
+    a, ka = epic(pid="A")
+    z, kz = epic(pid="Z", created="2026-11-21T00:00:00.000Z")
+    b, p = Board([a, z], ka + kz), Platform(drop_first_outcome_response=True)
+    res = live(b, p, max_parents=2)
+    assert "ledger_blind" not in res
+    writes = [w for w in p.intake_writes if w["phase"] == "executed"]
+    assert len(writes) == 3 and writes[0] == writes[1]       # byte-identical retry for A, then Z
+    assert b.of("move", "Z") != [] and row(res, "Z")["executed"]["moved"]
+
+
+def test_a_dry_run_tick_does_not_block_the_live_tick_of_the_same_iteration():   # check 9
+    a, ka = epic(pid="A")
+    p = Platform()
+    dry(Board([a], ka), p, iteration_plan_slug=SLUG)
+    b = Board([a], ka)
+    res = live(b, p)
+    assert len(_ticks(p)) == 2 and res["ledger"]["recorded"] is True
+    assert b.of("move", "A") != [] and "ledger_blind" not in res
+
+
+def test_a_second_live_tick_in_one_iteration_pulls_the_card_the_cap_held_back():  # check 10
+    a, ka = epic(pid="A")
+    z, kz = epic(pid="Z", created="2026-11-21T00:00:00.000Z")
+    p = Platform()
+    b1 = Board([a, z], ka + kz)
+    r1 = live(b1, p, max_parents=1)
+    assert b1.of("move", "A") != [] and b1.of("move", "Z") == []
+    assert row(r1, "Z")["held_back"]
+    b2 = Board([z], kz)                       # A is In Progress now
+    r2 = live(b2, p, max_parents=1)
+    assert b2.of("move", "Z") != [] and row(r2, "Z")["executed"]["moved"]
+    assert "ledger_blind" not in r2 and len(_ticks(p)) == 2
 
 
 def test_dry_run_records_every_candidate_kind_and_makes_no_board_call_but_reads():
