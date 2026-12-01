@@ -231,6 +231,9 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         be pulled and dispatched, writing nothing. ``dry_run: false`` writes, and is refused
         (409) unless ``iteration_plan_slug`` names a Plan with a running iteration, or while
         another live tick is running. ``plan_slug`` only narrows which Planned cards are read.
+        With ``iteration_plan_slug`` naming a running iteration, both modes record one row per
+        evaluated candidate on that iteration's intake record (see ``ledger`` in the result);
+        live acts only on rows AP-MT accepted, else ``ledger_blind`` and no board write.
         Like sweep-attention it answers ``pending`` after 24s and lets the tick finish."""
         token = cfg.get("agents_platform_token")
         workspace = kanban_dispatch._this_workspace()
