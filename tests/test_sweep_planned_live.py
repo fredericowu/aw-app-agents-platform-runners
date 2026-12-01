@@ -82,20 +82,49 @@ class Board:
 
 
 class Platform:
-    def __init__(self, *, running=(IT, []), dispatch_error="", annotate_error=None):
+    """Fakes the AP-MT intake door (design v2): the rules are per tick_id. First evaluated write
+    per card in a tick wins; one outcome per card per tick, an identical replay is acknowledged."""
+
+    def __init__(self, *, running=(IT, []), dispatch_error="", intake_error=None, outcome_error=None,
+                 reject_cards=(), drop_first_outcome_response=False):
         self.running = running
-        self.dispatch_error, self.annotate_error = dispatch_error, annotate_error
-        self.annotated, self.dispatched = [], []
+        self.dispatch_error, self.intake_error, self.outcome_error = dispatch_error, intake_error, outcome_error
+        self.reject_cards = set(reject_cards)       # cards the ledger answers as duplicates
+        self.drop_response = drop_first_outcome_response
+        self.dispatched, self.intake_writes, self.rows, self.outcomes = [], [], {}, {}
 
     async def running_iteration(self, slug):
         if isinstance(self.running, Exception):
             raise self.running
         return self.running
 
-    async def annotate(self, slug, iteration_id, items):
-        if self.annotate_error:
-            raise RuntimeError(self.annotate_error)
-        self.annotated.append(items)
+    async def record_intake(self, slug, iteration_id, payload):
+        self.intake_writes.append(payload)
+        tick = payload["tick_id"]
+        if payload["phase"] == "evaluated":
+            if self.intake_error:
+                raise RuntimeError(self.intake_error)
+            acc, dup = [], []
+            for r in payload["rows"]:
+                k = (tick, r["card"])
+                (dup if k in self.rows or r["card"] in self.reject_cards else acc).append(r["card"])
+                self.rows.setdefault(k, r)
+            return {"accepted": acc, "duplicates": dup, "duplicate_count": len(dup)}
+        if self.outcome_error:
+            raise RuntimeError(self.outcome_error)
+        k = (tick, payload["card"])
+        if k in self.outcomes:
+            if self.outcomes[k] != payload["executed"]:
+                raise RuntimeError("HTTP 409 different outcome")
+            return {"replayed": True}
+        self.outcomes[k] = payload["executed"]
+        if self.drop_response:                      # applied on the server, response lost
+            self.drop_response = False
+            raise RuntimeError("connection reset")
+        return {"replayed": False}
+
+    def outcome(self, card):
+        return next(v for (t, c), v in self.outcomes.items() if c == card)
 
     async def pending_questions(self): return {}
     async def size_holds(self): return {"mode": "enforce", "holds": {}}
@@ -167,8 +196,13 @@ def test_pull_moves_stamps_comments_and_dispatches_the_child_through_sweep_ready
     assert b.of("move", "Pc1") == []  # one child in flight per parent
     assert res["tick"]["pulled"] == 1 and res["tick"]["dispatched"] == 1
     assert row(res, "P")["executed"]["dispatched"]["run_id"] == "run-1"
-    actions = {a["card"]: a["action"] for batch in p.annotated for a in batch}
-    assert actions == {"P": kd.INTAKE_PULLED, "Pc0": f"{kd.INTAKE_DISPATCHED}-architect"}
+    # acceptance 2: one row with the pull AND the dispatch, child, parent, route, run id
+    assert p.outcome("P")["moved"] == "In Progress"
+    assert p.outcome("P")["dispatched"] == {"child": "Pc0", "parent": "P", "route": "architect",
+                                             "run_id": "run-1"}
+    stored = p.rows[(res["ledger"]["tick_id"], "P")]
+    assert stored["predicted"]["child"] == "Pc0" and stored["this_tick"] is True
+    assert res["ledger"]["recorded"] is True and res["ledger"]["accepted"] == 1
 
 
 def test_plan_slug_is_stamped_only_when_empty():
@@ -341,13 +375,133 @@ def test_an_unwritable_journal_stops_the_tick_before_any_dispatch(monkeypatch):
     assert "unwritable" in row(res, "A")["executed"]["dispatch_failed"]
 
 
-def test_a_failed_annotation_is_only_a_warning():
+def test_evaluated_write_refused_means_zero_board_writes_and_ledger_blind():
     a, ka = epic(pid="A")
     z, kz = epic(pid="Z", created="2026-11-21T00:00:00.000Z")
-    b, p = Board([a, z], ka + kz), Platform(annotate_error="HTTP 500")
+    b, p = Board([a, z], ka + kz), Platform(intake_error="HTTP 404")
+    res = live(b, p, max_parents=2)   # acceptance 4: AP-MT without the door answers 404
+    assert res["ledger_blind"] is True and b.writes == [] and p.dispatched == []
+    assert res["ledger"]["recorded"] is False and "404" in res["ledger"]["error"]
+    assert all("ledger-blind" in row(res, c)["executed"]["skipped"] for c in "AZ")
+    assert any("ledger write failed" in w for w in res["warnings"])
+
+
+def test_a_card_the_ledger_already_holds_is_not_acted_on_twice():
+    a, ka = epic(pid="A")
+    b, p = Board([a], ka), Platform(reject_cards={"A"})   # the ledger answers A as a duplicate
+    res = live(b, p)
+    assert res["ledger"]["duplicates"] == 1 and b.writes == [] and p.dispatched == []
+    assert "not accepted" in row(res, "A")["executed"]["skipped"]
+
+
+def test_a_failed_outcome_write_is_retried_once_then_the_tick_stops_writing():
+    a, ka = epic(pid="A")
+    z, kz = epic(pid="Z", created="2026-11-21T00:00:00.000Z")
+    b, p = Board([a, z], ka + kz), Platform(outcome_error="HTTP 500")
     res = live(b, p, max_parents=2)
-    assert "journal_blind" not in res and any("annotation failed" in w for w in res["warnings"])
-    assert len(p.dispatched) == 2
+    assert res["ledger_blind"] is True
+    assert [w["phase"] for w in p.intake_writes].count("executed") == 2   # one try + one retry
+    assert b.of("move", "Z") == [] and "ledger-blind" in row(res, "Z")["executed"]["skipped"]
+
+
+def test_dispatch_failure_and_unwritable_journal_land_on_the_row(monkeypatch):
+    a, ka = epic(pid="A")
+    b, p = Board([a], ka), Platform(dispatch_error="boom")
+    res = live(b, p)                  # acceptance 3a
+    assert p.outcome("A")["dispatch_failed"] and row(res, "A")["executed"]["dispatch_failed"]
+    monkeypatch.setattr(kd, "intake_journal_add",
+                        lambda *a_, **k: (_ for _ in ()).throw(OSError("disk full")))
+    a2, ka2 = epic(pid="B")
+    b2, p2 = Board([a2], ka2), Platform()
+    live(b2, p2)                      # acceptance 3b
+    assert "unwritable" in p2.outcome("B")["dispatch_failed"]
+
+
+def _ticks(p):
+    return {w["tick_id"] for w in p.intake_writes}
+
+
+def test_every_write_of_a_tick_carries_the_one_tick_id_the_result_reports():
+    a, ka = epic(pid="A")
+    b, p = Board([a], ka), Platform()
+    res = live(b, p)
+    assert len(_ticks(p)) == 1 and res["ledger"]["tick_id"] in _ticks(p)
+    assert [w["phase"] for w in p.intake_writes] == ["evaluated", "executed"]
+    assert len(res["ledger"]["tick_id"]) >= 8
+
+
+def test_a_lost_outcome_response_is_retried_and_the_tick_goes_on():     # check 11
+    a, ka = epic(pid="A")
+    z, kz = epic(pid="Z", created="2026-11-21T00:00:00.000Z")
+    b, p = Board([a, z], ka + kz), Platform(drop_first_outcome_response=True)
+    res = live(b, p, max_parents=2)
+    assert "ledger_blind" not in res
+    writes = [w for w in p.intake_writes if w["phase"] == "executed"]
+    assert len(writes) == 3 and writes[0] == writes[1]       # byte-identical retry for A, then Z
+    assert b.of("move", "Z") != [] and row(res, "Z")["executed"]["moved"]
+
+
+def test_a_dry_run_tick_does_not_block_the_live_tick_of_the_same_iteration():   # check 9
+    a, ka = epic(pid="A")
+    p = Platform()
+    dry(Board([a], ka), p, iteration_plan_slug=SLUG)
+    b = Board([a], ka)
+    res = live(b, p)
+    assert len(_ticks(p)) == 2 and res["ledger"]["recorded"] is True
+    assert b.of("move", "A") != [] and "ledger_blind" not in res
+
+
+def test_a_second_live_tick_in_one_iteration_pulls_the_card_the_cap_held_back():  # check 10
+    a, ka = epic(pid="A")
+    z, kz = epic(pid="Z", created="2026-11-21T00:00:00.000Z")
+    p = Platform()
+    b1 = Board([a, z], ka + kz)
+    r1 = live(b1, p, max_parents=1)
+    assert b1.of("move", "A") != [] and b1.of("move", "Z") == []
+    assert row(r1, "Z")["held_back"]
+    b2 = Board([z], kz)                       # A is In Progress now
+    r2 = live(b2, p, max_parents=1)
+    assert b2.of("move", "Z") != [] and row(r2, "Z")["executed"]["moved"]
+    assert "ledger_blind" not in r2 and len(_ticks(p)) == 2
+
+
+def test_dry_run_records_every_candidate_kind_and_makes_no_board_call_but_reads():
+    pull, kp = epic(pid="P")
+    held = card("H", tags=["decision"])
+    cont, kc = epic(pid="C", status="In Progress")
+    cap_a, kca = epic(pid="X", created="2026-11-25T00:00:00.000Z")
+    b, p = Board([pull, held, cap_a], kp + kc + kca, in_progress=[cont]), Platform()
+    res = dry(b, p, iteration_plan_slug=SLUG, max_parents=1)   # acceptance 1
+    assert b.writes == [] and p.dispatched == [] and p.outcomes == {}
+    (w,) = p.intake_writes
+    assert w["mode"] == "dry_run" and w["phase"] == "evaluated"
+    by = {r["card"]: r for r in w["rows"]}
+    assert set(by) == {r["page_id"] for r in res["results"]} == {"P", "H", "C", "X"}
+    assert by["P"]["decision"] == "would-pull" and by["P"]["predicted"]["child"] == "Pc0"
+    assert by["C"]["decision"] == "would-continue" and by["C"]["kind"] == "continue"
+    assert by["H"]["decision"] == "skipped" and by["H"]["reason"] == "decision-tag"
+    assert by["X"]["held_back"] == "parent cap for this tick" and by["X"]["this_tick"] is False
+    assert "cards" not in res          # the planned node must not look like a gate candidate list
+    assert res["ledger"]["mode"] == "dry_run" and res["ledger"]["accepted"] == 4
+
+
+def test_dry_run_without_a_slug_or_iteration_writes_nothing_and_says_so():
+    a, ka = epic(pid="A")
+    p = Platform(running=None)
+    r1 = dry(Board([a], ka), p)
+    assert p.intake_writes == [] and "no iteration_plan_slug" in r1["ledger"]["error"]
+    r2 = dry(Board([a], ka), p, iteration_plan_slug=SLUG)
+    assert p.intake_writes == [] and "no running iteration" in r2["ledger"]["error"]
+    p3 = Platform(intake_error="HTTP 500")
+    r3 = dry(Board([a], ka), p3, iteration_plan_slug=SLUG)   # a failed preview write changes nothing
+    assert r3["results"][0]["decision"] == "would-pull" and r3["ledger"]["recorded"] is False
+    assert "ledger_blind" not in r3
+
+
+def test_an_empty_candidate_set_is_still_recorded():
+    p = Platform()
+    res = dry(Board([], []), p, iteration_plan_slug=SLUG)
+    assert p.intake_writes[0]["rows"] == [] and res["ledger"]["recorded"] is True
 
 
 # ── sweep_attention: epic-managed-by-intake ─────────────────────────────

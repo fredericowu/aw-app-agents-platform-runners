@@ -640,6 +640,17 @@ class PlatformClient:
             raise RuntimeError(f"annotation write failed (HTTP {resp.status_code}): "
                                f"{resp.text[:200]}")
 
+    async def record_intake(self, plan_slug: str, iteration_id: str, payload: dict) -> dict:
+        """Write to the iteration's Planned-intake record (its own door, never the annotations).
+        Raises on anything but 200: a 404 is an AP-MT that predates the door, a 409 a refused write."""
+        resp = await self._c.post(
+            f"{self._base}/api/plans/{plan_slug}/iterations/{iteration_id}/intake", json=payload)
+        if resp.status_code != 200:
+            raise RuntimeError(f"intake record write failed (HTTP {resp.status_code}): "
+                               f"{resp.text[:200]}")
+        body = resp.json()
+        return body if isinstance(body, dict) else {}
+
     async def return_to_caller(self, run_id: str, message: str) -> dict:
         """Wake whoever dispatched ``run_id``. A no-op on the platform side when
         the run already has ``call_me_back``, since that path delivers on finish."""
@@ -1645,10 +1656,6 @@ PLANNED_LIST_LIMIT = 100
 PLANNED_CONCURRENCY = 4
 # Same default the single-card execute route uses for a card with no TargetSlug.
 PLANNED_DEFAULT_TARGET = "kanban-tasks"
-# The iteration-ledger annotation actions intake writes (for people; the 24h budget reads
-# intake's own dispatch journal, not these).
-INTAKE_DISPATCHED = "intake-dispatched"
-INTAKE_PULLED = "intake-pulled"
 _PRIORITY_RANK = {"high": 0, "medium": 1, "low": 2}
 _OPEN_CHILD = ("backlog", "planned")
 _IN_MOTION_CHILD = ("in progress", "ready")
@@ -1877,7 +1884,7 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
     Project Manager) advances those. ``this_tick`` marks the rows the caps let through now.
 
     ``dry_run=False`` writes, and only inside a running iteration of ``iteration_plan_slug``
-    (the iteration hosts the tick and its ledger annotations); otherwise
+    (the iteration hosts the tick and its intake record); otherwise
     it raises PlannedIntakeRefused before touching anything. Order of a live tick: lane
     counts read once (WIP brake), 24h budget read, continuation dispatches, then pulls. A
     pulled parent moves to In Progress, gets PlanSlug stamped only if it was empty and one
@@ -1886,6 +1893,19 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
     """
     live = not dry_run
     iteration_id = None
+    ledger_error: str | None = None
+    if dry_run and iteration_plan_slug:
+        # Best effort: a dry run records its preview rows when a running iteration exists, and
+        # never refuses because there is none.
+        try:
+            found = await platform.running_iteration(iteration_plan_slug)
+            iteration_id = found[0] if found else None
+            if not found:
+                ledger_error = f"plan {iteration_plan_slug!r} has no running iteration: nothing recorded"
+        except Exception as exc:
+            ledger_error = f"running iteration unreadable: {str(exc)[:200]}"
+    elif dry_run:
+        ledger_error = "no iteration_plan_slug: nothing recorded"
     if live:
         if not iteration_plan_slug:
             raise PlannedIntakeRefused(
@@ -1933,7 +1953,7 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
             "max_dispatches_per_tick": max_dispatches, "one_child_in_flight_per_parent": True,
             "token_budget_24h": token_budget_24h}
     out: dict = {"dry_run": dry_run, "plan_slug": plan_slug, "wip": wip, "budget": budget, "caps": caps}
-    if live:
+    if live or iteration_id:
         out.update(iteration_plan_slug=iteration_plan_slug, iteration_id=iteration_id)
 
     planned = await asyncio.to_thread(board.ready_cards, "planned", limit, plan_slug or None)
@@ -2059,18 +2079,60 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
             if r.get("dispatch"):
                 dispatches += 1
 
-    if live:
-        await _execute_intake(board, platform, rows=[r for r in cont_rows + pull_rows if r.get("this_tick")],
-                              slug=iteration_plan_slug, iteration_id=iteration_id, now=now,
-                              default_target_slug=default_target_slug,
-                              read_coder_setting=read_coder_setting, warnings=warnings, out=out)
-
     out["results"] = rows
     out["tick"] = {"would_pull": pulls, "would_dispatch": dispatches,
                    "eligible": sum(1 for r in eligible if r["kind"] == "pull"),
                    "skipped": sum(1 for r in rows if r.get("skipped")),
                    "withheld": sum(1 for r in rows if r.get("decision") == "withheld"),
                    "errors": sum(1 for r in rows if r.get("error"))}
+
+    # The evaluated rows are written once, before any board write, in both modes (an empty set
+    # too: "ran, nothing to consider" differs from "never wrote"). Live acts only on rows the
+    # ledger accepted.
+    mode = "live" if live else "dry_run"
+    # One id per call: the ledger's rules (first write per card wins, mode, one outcome per card)
+    # are scoped to this tick, so a preview and a live tick, or two live ticks, can share an
+    # iteration. Sent on the evaluated write and on every outcome write.
+    tick_id = f"tick-{uuid.uuid4().hex[:16]}"
+    ledger: dict = {"iteration_id": iteration_id, "tick_id": tick_id, "mode": mode,
+                    "recorded": False, "accepted": 0, "duplicates": 0, "error": ledger_error}
+    out["ledger"] = ledger
+    accepted: set[str] | None = None
+    if iteration_id and iteration_plan_slug:
+        try:
+            resp = await platform.record_intake(iteration_plan_slug, iteration_id, {
+                "phase": "evaluated", "mode": mode, "tick_id": tick_id, "source": "planned-intake",
+                "tick": {"wip": wip, "budget": budget, "caps": caps, "scanned": out["scanned"],
+                         "list_truncated": out["list_truncated"],
+                         "in_progress_parents_scanned": out["in_progress_parents_scanned"],
+                         "counts": dict(out["tick"])},
+                "rows": [_intake_row(r) for r in rows]})
+            accepted = {_norm_id(c) for c in resp.get("accepted") or []}
+            ledger.update(recorded=True, accepted=len(accepted),
+                          duplicates=int(resp.get("duplicate_count") or 0), error=None)
+        except Exception as exc:
+            ledger["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    if live:
+        acting = [r for r in cont_rows + pull_rows if r.get("this_tick")]
+        if accepted is None:
+            out["ledger_blind"] = True
+            warnings.append("the intake ledger write failed or was refused, so no board write "
+                            f"happens this tick: {ledger['error']}")
+            for r in acting:
+                r["executed"] = {"skipped": "ledger-blind: the evaluated rows were not recorded"}
+        else:
+            rows_ok = []
+            for r in acting:
+                if _norm_id(r.get("page_id")) in accepted:
+                    rows_ok.append(r)
+                else:
+                    r["executed"] = {"skipped": "not accepted by the ledger: already evaluated "
+                                                "in this iteration"}
+            await _execute_intake(board, platform, rows=rows_ok,
+                                  slug=iteration_plan_slug, iteration_id=iteration_id, now=now,
+                                  default_target_slug=default_target_slug,
+                                  read_coder_setting=read_coder_setting, warnings=warnings, out=out)
+
     if live:
         done = [r.get("executed") or {} for r in rows]
         out["tick"].update(pulled=sum(1 for e in done if e.get("moved")),
@@ -2079,6 +2141,32 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
                                       or (r.get("executed") or {}).get("dispatch_failed")))
     if warnings:
         out["warnings"] = warnings
+    return out
+
+
+def _intake_row(r: dict) -> dict:
+    """One evaluated candidate as the ledger stores it (design-4295bf3b-intake-ledger:v1)."""
+    if r.get("skipped"):
+        decision = "skipped"
+        extra = r.get("detail") or r.get("reasons")
+        reason = f"{r['skipped']}" + (f": {extra}" if extra else "")
+    elif r.get("decision") == "withheld":
+        decision, reason = "withheld", r.get("withheld")
+    elif r.get("decision"):
+        decision, reason = r["decision"], r.get("error")
+    else:
+        decision, reason = "error", r.get("error")
+    out: dict = {"card": r.get("page_id"), "kind": r.get("kind"), "title": r.get("title"),
+                 "decision": decision, "reason": reason, "this_tick": bool(r.get("this_tick")),
+                 "held_back": r.get("held_back")}
+    if r.get("decision") in ("would-pull", "would-continue"):
+        d = r.get("dispatch")
+        if d:
+            out["predicted"] = {"child": d.get("page_id"), "child_title": d.get("title"),
+                                "child_status": d.get("status"), "route": d.get("agent_slug"),
+                                "route_source": d.get("agent_source")}
+        else:
+            out["predicted"] = {"no_dispatch": r.get("no_dispatch")}
     return out
 
 
@@ -2097,13 +2185,15 @@ async def _execute_intake(board: BoardClient, platform, *, rows: list[dict], slu
         ex: dict = {}
         r["executed"] = ex
         try:
+            if out.get("ledger_blind"):
+                ex["skipped"] = "ledger-blind: no more writes this tick"
+                continue
             if out.get("journal_blind"):
                 ex["skipped"] = "journal-blind: no more writes this tick"
                 continue
             dispatch = r.get("dispatch")
             note = (f"dispatching child {dispatch.get('title')!r} to {dispatch.get('agent_slug')}"
                     if dispatch else r.get("no_dispatch") or "no child to dispatch")
-            annotations: list[dict] = []
             if r["kind"] == "pull":
                 await asyncio.to_thread(board.move, r["page_id"], "running")
                 ex["moved"] = "In Progress"
@@ -2124,8 +2214,6 @@ async def _execute_intake(board: BoardClient, platform, *, rows: list[dict], slu
                         f"Planned to In Progress; {note}.")
                 except BoardUnavailable as exc:
                     ex["comment_error"] = str(exc)[:200]
-                annotations.append({"card": r["page_id"], "action": INTAKE_PULLED,
-                                    "why": f"pulled from Planned by intake; {note}"[:500]})
             if dispatch:
                 try:
                     intake_journal_add(dispatch["page_id"], r["page_id"], now)
@@ -2143,19 +2231,30 @@ async def _execute_intake(board: BoardClient, platform, *, rows: list[dict], slu
                     default_target_slug=default_target_slug, read_coder_setting=read_coder_setting)
                 res = (outcome.get("results") or [{}])[0]
                 if res.get("run_id") and not res.get("skipped"):
-                    ex["dispatched"] = {"page_id": dispatch["page_id"], "run_id": res["run_id"],
-                                        "agent_slug": res.get("agent_slug") or dispatch.get("agent_slug")}
-                    annotations.append({
-                        "card": dispatch["page_id"],
-                        "action": f"{INTAKE_DISPATCHED}-{ex['dispatched']['agent_slug']}",
-                        "why": f"intake of {r.get('title')!r}; run {res['run_id']}"[:500]})
+                    ex["dispatched"] = {"child": dispatch["page_id"], "parent": r["page_id"],
+                                        "route": res.get("agent_slug") or dispatch.get("agent_slug"),
+                                        "run_id": res["run_id"]}
                 else:
                     ex["dispatch_failed"] = res.get("error") or res.get("skipped") or "no run started"
-            if annotations:
-                try:
-                    await platform.annotate(slug, iteration_id, annotations)
-                except Exception as exc:  # the ledger note is for people; the budget does not read it
-                    warnings.append(f"ledger annotation failed: {str(exc)[:200]}")
         except Exception as exc:  # per row: one bad card never ends the tick
             log.warning("planned intake: card %s failed", r.get("page_id"), exc_info=True)
             ex["error"] = f"{type(exc).__name__}: {str(exc)[:300]}"
+        finally:
+            # This row's outcome, right after its actions (also for a row skipped by a brake). A
+            # failed write is retried once, then the tick stops writing.
+            if not out.get("ledger_blind"):
+                # The same payload on both attempts: an identical replay is acknowledged by the
+                # ledger, so a lost response does not read as a missing outcome. ``ex`` carries
+                # no timestamp on purpose.
+                payload = {"phase": "executed", "mode": "live",
+                           "tick_id": (out.get("ledger") or {}).get("tick_id"),
+                           "card": r["page_id"], "executed": ex}
+                for attempt in (1, 2):
+                    try:
+                        await platform.record_intake(slug, iteration_id, payload)
+                        break
+                    except Exception as exc:
+                        if attempt == 2:
+                            out["ledger_blind"] = True
+                            warnings.append(f"the intake outcome for {r['page_id']} could not be "
+                                            f"recorded ({str(exc)[:200]}): no more writes this tick")

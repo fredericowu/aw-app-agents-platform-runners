@@ -1997,7 +1997,12 @@ async def _list_tools() -> list[Tool]:
                           "pending|terminal|skipped|unaccounted|mismatch. Also "
                           "returns outstanding, scanned and beyond_window. Live: "
                           "keeps changing after the iteration closed. "
-                          "`card_status_read=false` means card Status was not read."),
+                          "`card_status_read=false` means card Status was not read. The "
+                          "separate `intake` section is the Planned-intake record "
+                          "(dry run or live): one row per evaluated candidate with "
+                          "decision, prediction, outcome and a derived status "
+                          "previewed|not-acted|acted|failed|outcome-missing; "
+                          "`also_in_attention` marks a card in both tables."),
              inputSchema={"type": "object",
                           "properties": {"slug": {"type": "string"},
                                          "iteration_id": {"type": "string"}},
