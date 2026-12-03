@@ -78,7 +78,7 @@ def test_build_container_kwargs_for_agy(monkeypatch, tmp_path, model):
     gemini_mount = any(v.get("bind") == "/home/ubuntu/.gemini" for v in volumes.values())
     assert gemini_mount, f"Expected /home/ubuntu/.gemini in {volumes}"
     # Per-container tool cache (race fix): tmpfs, not shared
-    assert kwargs["tmpfs"] == {"/home/ubuntu/.gemini/antigravity-cli/mcp": "mode=1777"}
+    assert kwargs["tmpfs"] == _EPH
 
 
 def test_agy_resume_conversation(monkeypatch, tmp_path):
@@ -128,6 +128,11 @@ def test_runner_status_resolves_agy(monkeypatch, tmp_path):
     assert status["version"] == "1.5.9"
 
 
+_EPH = {f"/home/ubuntu/.gemini/antigravity-cli/{d}": "mode=1777"
+        for d in ("mcp", "brain", "log", "cache", "presence")}
+assert "conversations" not in "".join(_EPH)  # conversations must persist
+
+
 def _agy_env(monkeypatch, tmp_path):
     monkeypatch.setenv("AW_WORKSPACE_HOST_DIR", "/host/workspace")
     monkeypatch.setenv("AW_WORKSPACE_HOME_HOST_DIR", "/host/home")
@@ -169,7 +174,8 @@ def test_agy_populated_home_stages_token_only(monkeypatch, tmp_path):
                    for p in _staged(tmp_path).rglob("*") if p.is_file())
     assert files == ["antigravity-cli/antigravity-oauth-token"]
     # host-side mountpoint for the tmpfs exists
-    assert (shared / "antigravity-cli" / "mcp").is_dir()
+    for rel in ("mcp", "brain", "log", "cache", "presence"):
+        assert (shared / "antigravity-cli" / rel).is_dir()
 
 
 def test_agy_unpopulated_home_first_copy_skips_bulk(monkeypatch, tmp_path):
@@ -203,7 +209,7 @@ def test_agy_staging_failure_fallback_still_gets_tmpfs(monkeypatch, tmp_path):
 
     monkeypatch.setattr(execute_mod.shutil, "copytree", boom)
     _i, _a, kwargs, _m = execute_mod._build_container_kwargs(_job("agy-fb"))
-    assert kwargs["tmpfs"] == {"/home/ubuntu/.gemini/antigravity-cli/mcp": "mode=1777"}
+    assert kwargs["tmpfs"] == _EPH
 
 
 def test_agy_no_host_home_bind_fallback_gets_tmpfs(monkeypatch, tmp_path):
@@ -211,4 +217,4 @@ def test_agy_no_host_home_bind_fallback_gets_tmpfs(monkeypatch, tmp_path):
     monkeypatch.setattr(execute_mod, "WORKSPACE_HOME_HOST_DIR", "")
     monkeypatch.setenv("AW_WORKSPACE_HOME_HOST_DIR", "")
     _i, _a, kwargs, _m = execute_mod._build_container_kwargs(_job("agy-nohome"))
-    assert kwargs["tmpfs"] == {"/home/ubuntu/.gemini/antigravity-cli/mcp": "mode=1777"}
+    assert kwargs["tmpfs"] == _EPH
