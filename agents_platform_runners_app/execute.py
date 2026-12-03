@@ -232,6 +232,29 @@ AGY_TOKEN_REL = "antigravity-cli/antigravity-oauth-token"
 #: start and watches it; a foreign temp+rename in a SHARED copy registers a tool
 #: twice ("tool name conflict", exit 3, not retryable). ~3.5 MB, RAM only.
 AGY_TOOLCACHE_REL = "antigravity-cli/mcp"
+#: Everything agy writes per run that nothing reads back, on per-container tmpfs
+#: so the shared home does not grow per run (measured 2026-11-26: brain +112 KB,
+#: log +18 KB per run; 115 MB and 123 MB accumulated). ``conversations`` is
+#: deliberately NOT here: it is the resumable history and must persist.
+#: Verified 2026-12-03: a conversation whose first turn used write/read tools was
+#: resumed by id from a second container with all five on tmpfs and recalled the
+#: codeword and the tool-written file; a further tool turn also succeeded. brain
+#: (tool/plan artefacts), log, cache and presence locks are not needed to resume.
+AGY_EPHEMERAL_RELS = (AGY_TOOLCACHE_REL,
+                      "antigravity-cli/brain", "antigravity-cli/log",
+                      "antigravity-cli/cache", "antigravity-cli/presence")
+
+
+def _agy_tmpfs(container_home: str) -> dict:
+    return {f"{container_home}/{rel}": "mode=1777" for rel in AGY_EPHEMERAL_RELS}
+
+
+def _agy_prepare_mountpoints(host_home: "Path") -> None:
+    """Host-side mountpoints must exist or podman creates them as root."""
+    for rel in AGY_EPHEMERAL_RELS:
+        _d = host_home / rel
+        _d.mkdir(parents=True, exist_ok=True)
+        _d.chmod(0o777)
 
 
 def _agy_home_populated(shared_home: "Path") -> bool:
@@ -310,7 +333,13 @@ def _reap_isolated_dirs(parent: "Path") -> None:
             if _recent_activity(entry) >= cutoff:
                 continue
             shutil.rmtree(entry, ignore_errors=True)
-            log.info("execute: reaped stale isolated run dir %s", entry)
+            if entry.exists():
+                # ignore_errors hides files the runner user cannot unlink
+                # (written by a container uid) — say so instead of retrying
+                # silently on every dispatch forever.
+                log.warning("execute: stale isolated run dir %s could not be fully removed", entry)
+            else:
+                log.info("execute: reaped stale isolated run dir %s", entry)
         except Exception:  # noqa: BLE001 — housekeeping never fails a dispatch
             log.warning("execute: could not reap %s", entry, exc_info=True)
 
@@ -331,12 +360,24 @@ def _reap_isolated_dirs_all() -> None:
     where this code puts things — a glob would eventually find a directory
     named "isolated" belonging to something else and delete inside it.
     """
-    home = Path(REAL_HOME)
-    for spec in CLI_SPECS.values():
-        creds_dir = spec.get("creds_dir")
-        if not creds_dir:
-            continue
-        _reap_isolated_dirs(home / creds_dir / "isolated")
+    # Run dirs are created under REAL_HOME with a direct home mount and under
+    # the workspace tree otherwise (_isolated_run_paths); sweep both.
+    bases = [Path(REAL_HOME)]
+    if Path(WORKSPACE_CONTAINER_DIR) != bases[0]:
+        bases.append(Path(WORKSPACE_CONTAINER_DIR))
+    for home in bases:
+        for spec in CLI_SPECS.values():
+            creds_dir = spec.get("creds_dir")
+            if not creds_dir:
+                continue
+            root = home / creds_dir / "isolated"
+            # A symlinked component would make iterdir()/rmtree() delete
+            # outside the base (e.g. an archive); skip such roots.
+            if any((home / part).is_symlink() for part in
+                   (creds_dir, f"{creds_dir}/isolated")):
+                log.warning("execute: not sweeping %s: symlinked component", root)
+                continue
+            _reap_isolated_dirs(root)
 
 
 def _recent_activity(entry: "Path") -> float:
@@ -2479,7 +2520,7 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
     # the fallback branch below already documents) — the workspace's own
     # `codex login` remains the source of truth.
     creds_staged = False
-    agy_toolcache: str | None = None
+    agy_tmpfs: dict | None = None
     codex_config_path = None
     if direct_home_mount and not spec.get("env_token_auth"):
         creds_copy = isolated_host_dir / "creds"
@@ -2605,14 +2646,12 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
     if cli in ("agy", "antigravity") and not creds_staged:
         # Fallback home mounts (no host home bind / staging failed) share the
         # same tool-cache dir across runs — isolate it the same way.
-        agy_toolcache = f"/home/ubuntu/{creds_dir}/{AGY_TOOLCACHE_REL}"
+        agy_tmpfs = _agy_tmpfs(f"/home/ubuntu/{creds_dir}")
         _fb_home = _real_home if direct_home_mount else Path(WORKSPACE_CONTAINER_DIR)
         try:
-            _tc = _fb_home / creds_dir / AGY_TOOLCACHE_REL
-            _tc.mkdir(parents=True, exist_ok=True)
-            _tc.chmod(0o777)
+            _agy_prepare_mountpoints(_fb_home / creds_dir)
         except Exception:
-            log.warning("execute: could not prepare agy tool-cache mountpoint", exc_info=True)
+            log.warning("execute: could not prepare agy tmpfs mountpoints", exc_info=True)
 
     # Private per-run copy of ~/.claude.json (see _write_claude_json_seed). It
     # lives in the isolated run dir, already visible in the container in every
@@ -3043,13 +3082,11 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
             staged_home = "/home/ubuntu/.gemini"
             _mount(_home_rel, staged_home, ro=False)
             # Mountpoint must exist host-side or podman creates it as root.
-            agy_toolcache = f"{staged_home}/{AGY_TOOLCACHE_REL}"
+            agy_tmpfs = _agy_tmpfs(staged_home)
             try:
-                _tc = _home_abs / AGY_TOOLCACHE_REL
-                _tc.mkdir(parents=True, exist_ok=True)
-                _tc.chmod(0o777)
+                _agy_prepare_mountpoints(_home_abs)
             except Exception:
-                log.warning("execute: could not prepare agy tool-cache mountpoint", exc_info=True)
+                log.warning("execute: could not prepare agy tmpfs mountpoints", exc_info=True)
             _inner = " ".join(shlex.quote(a) for a in argv)
             argv = ["sh", "-lc",
                     f'[ -f {staged_home}/antigravity-cli/antigravity-oauth-token ] || cp -a /aw-creds/. {staged_home}/ 2>/dev/null; '
@@ -3146,7 +3183,7 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
         "working_dir": "/opt/aw-workspace",
         "environment": env,
         "volumes": volumes,
-        **({"tmpfs": {agy_toolcache: "mode=1777"}} if agy_toolcache else {}),
+        **({"tmpfs": agy_tmpfs} if agy_tmpfs else {}),
         "detach": True,
         # NOT remove=True — _stream_cold_attempt needs the container to
         # still exist after it exits, to fetch its stderr (as `cli.stderr`
