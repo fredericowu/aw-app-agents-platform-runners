@@ -214,3 +214,26 @@ def test_the_all_sweep_also_covers_the_workspace_tree(tmp_path, monkeypatch):
     old = _aged(ws / ".gemini" / "isolated" / "stale", ISOLATED_KEEP_SECONDS + 60)
     mod._reap_isolated_dirs_all()
     assert not old.exists()
+
+
+@pytest.fixture(autouse=True)
+def _sandbox_workspace_root(tmp_path_factory, monkeypatch):
+    """The sweep also reads WORKSPACE_CONTAINER_DIR; never let a test touch the
+    real workspace's run dirs."""
+    import agents_platform_runners_app.execute as mod
+
+    monkeypatch.setattr(mod, "WORKSPACE_CONTAINER_DIR",
+                        str(tmp_path_factory.mktemp("ws-sandbox")))
+
+
+def test_the_all_sweep_skips_a_symlinked_isolated_root(tmp_path, monkeypatch):
+    import agents_platform_runners_app.execute as mod
+
+    home, ws, archive = tmp_path / "home", tmp_path / "ws", tmp_path / "archive"
+    monkeypatch.setattr(mod, "REAL_HOME", str(home))
+    monkeypatch.setattr(mod, "WORKSPACE_CONTAINER_DIR", str(ws))
+    kept = _aged(archive / "old-run", ISOLATED_KEEP_SECONDS + 60)
+    (ws / ".gemini").mkdir(parents=True)
+    (ws / ".gemini" / "isolated").symlink_to(archive)
+    mod._reap_isolated_dirs_all()
+    assert kept.exists()

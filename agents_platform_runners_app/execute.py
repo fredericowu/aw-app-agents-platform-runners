@@ -370,7 +370,14 @@ def _reap_isolated_dirs_all() -> None:
             creds_dir = spec.get("creds_dir")
             if not creds_dir:
                 continue
-            _reap_isolated_dirs(home / creds_dir / "isolated")
+            root = home / creds_dir / "isolated"
+            # A symlinked component would make iterdir()/rmtree() delete
+            # outside the base (e.g. an archive); skip such roots.
+            if any((home / part).is_symlink() for part in
+                   (creds_dir, f"{creds_dir}/isolated")):
+                log.warning("execute: not sweeping %s: symlinked component", root)
+                continue
+            _reap_isolated_dirs(root)
 
 
 def _recent_activity(entry: "Path") -> float:
