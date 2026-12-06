@@ -26,3 +26,10 @@ def test_reply_language_rule_present():
     skill = FILES[0].read_text(encoding="utf-8")
     assert "## Reply language" in skill
     assert "latest" in skill and "English" in skill
+
+
+def test_both_sources_state_the_operative_rule():
+    for f in FILES:
+        text = f.read_text(encoding="utf-8")
+        assert re.search(r"latest\W*\s+message", text), f
+        assert re.search(r"(default to|use)\s+English", text), f

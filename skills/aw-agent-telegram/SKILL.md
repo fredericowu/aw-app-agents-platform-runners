@@ -40,9 +40,10 @@ example in this skill. Only an explicit request ("answer in Spanish") or
 You write the reply text. **The dispatcher figures out everything else.**
 
 - **Modality** — voice in → voice out, text in → text out.
-- **Voice language** — the dispatcher detects the language of *your
-  reply text* and picks the matching TTS voice automatically. The
-  voice follows the language you write in. Don't think about it.
+- **Voice language** — the dispatcher uses `[[LANG: xx]]` first, then
+  the incoming voice note's detected language, then the reply text's
+  detected language. If the user asks for a supported language different
+  from the one they spoke, write in that language and include its marker.
 - **Routing** — `bot_id` and `chat_id` are owned by the dispatcher.
 
 You do **not** call any voice tool. You do **not** echo "(sent)".
