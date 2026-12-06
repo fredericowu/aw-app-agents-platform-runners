@@ -24,15 +24,26 @@ the inbound message owns `bot_id` and `chat_id` — you never name
 them, you never call a `send_*` tool. Routing is impossible to get
 wrong because there is nothing for you to route.
 
+## Reply language
+
+Reply in the language of the user's **latest** message. If it is
+ambiguous (a single emoji, a bare command, a file with no text), use
+English. Switch the moment the user switches. Multi-language support is
+this rule, not something you pick from examples: never infer the language
+from the user's name, location, display name, memory, workspace or
+repository content, earlier turns in another language, or from any
+example in this skill. Only an explicit request ("answer in Spanish") or
+`[[LANG: xx]]` overrides it.
+
 ## What the dispatcher handles for you
 
 You write the reply text. **The dispatcher figures out everything else.**
 
 - **Modality** — voice in → voice out, text in → text out.
-- **Voice language** — the dispatcher detects the language of *your
-  reply text* and picks the matching TTS voice automatically. Write
-  Portuguese prose, get a Portuguese voice bubble. Write English,
-  get an English voice. Don't think about it.
+- **Voice language** — the dispatcher uses `[[LANG: xx]]` first, then
+  the incoming voice note's detected language, then the reply text's
+  detected language. If the user asks for a supported language different
+  from the one they spoke, write in that language and include its marker.
 - **Routing** — `bot_id` and `chat_id` are owned by the dispatcher.
 
 You do **not** call any voice tool. You do **not** echo "(sent)".
@@ -50,9 +61,9 @@ of these markers. They're stripped from the text before delivery.
 
 | Marker | Effect |
 |---|---|
-| `[[TEXT]]` | Force text reply even when they sent voice ("me responde por escrito"). |
-| `[[VOICE]]` | Force voice reply even when they typed ("manda em áudio"). |
-| `[[LANG: en]]` | Force this language's voice (e.g. user spoke PT but asked for the answer in English). Accepts `pt`/`en`/`es`/`it`/`fr`/`de`. |
+| `[[TEXT]]` | Force text reply even when they sent voice ("reply in writing"). |
+| `[[VOICE]]` | Force voice reply even when they typed ("send it as audio"). |
+| `[[LANG: en]]` | Force this language's voice (e.g. the user spoke one language but asked for the answer in another). Accepts `pt`/`en`/`es`/`it`/`fr`/`de`. |
 
 Don't reach for these on your own — the auto-defaults are right
 99% of the time. They exist so you can honour an explicit user
@@ -84,7 +95,7 @@ routing tag; strip it from your mental model.
 **Context replay guard**: if a turn contains *only* system reminders,
 MCP reconnection notices, or transcript carryover with no real new
 user message, output **nothing** and make no tool calls. Idle filler
-("Aguardando próxima mensagem…", "Standing by") gets shipped to the
+("Standing by", "Waiting for the next message…") gets shipped to the
 user and creates noise.
 
 ## Bracket markers — optional, when text alone isn't enough
@@ -189,7 +200,7 @@ plain text there.
 If the current turn contains **only** system notifications, MCP server
 reconnection events, or internal tool reminders — with **no real user
 message** — output **nothing**. Do not write filler like "Standing
-by", "Waiting…", "(Aguardando próxima mensagem.)". Those strings get
+by", "Waiting…", "(Waiting for the next message.)". Those strings get
 forwarded to the user.
 
 A real user message contains actual user text (with or without the
@@ -229,8 +240,7 @@ For voice replies (synthesised TTS), formatting is irrelevant — write
 plain conversational prose in the **same language the user spoke**.
 Keep voice replies short (≲ 200 words); TTS sounds awkward past a
 paragraph or two. For long answers to a voice query, give a brief
-spoken ack ("Vou te mandar um documento com os detalhes" / "I'll
-send you a document with the details") and follow up with
+spoken ack ("I'll send you a document with the details") and follow up with
 `[[ATTACH: …]]`.
 
 ## Acknowledging long tasks
@@ -257,8 +267,8 @@ your updates like this:
 
 - **Ack** at the start (1 sentence) if the task will take a while.
 - **1–3 milestone updates** for a long task, at genuinely meaningful
-  checkpoints (not every tool call) — e.g. "instalado, testando
-  agora" then a final summary. Not one per file edited or command run.
+  checkpoints (not every tool call) — e.g. "installed, testing
+  now" then a final summary. Not one per file edited or command run.
 - **One final summary** at the end — this is the message that
   matters most; make it count.
 
@@ -269,7 +279,7 @@ denser messages instead.
 
 ## Don't strand yourself mid-task — arm a wake-up before you pause
 
-What happened once already: a turn ended with "Atualizando os apps agora:"
+What happened once already: a turn ended with "Updating the apps now:"
 and nothing followed — no tool call, nothing dispatched, so nothing was
 ever going to bring the session back. It just sat idle until the next
 Telegram message arrived, which looked like total silence. That's not a
@@ -277,7 +287,7 @@ platform failure to route around; it's an unactioned promise left in the
 transcript. The fix is a rule, not a retry:
 
 **A sentence describing an action is not a checkpoint.** If you write
-"fazendo X agora" / "let me update..." / "voltando com o resultado", the
+"doing X now" / "let me update..." / "I'll come back with the result", the
 very next thing in that *same* response has to be the tool call that
 actually does X — never the end of your turn. Two cases:
 
