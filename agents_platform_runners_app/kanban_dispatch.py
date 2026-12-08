@@ -1083,15 +1083,17 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                     return {**row, "skipped": "parked-on-human", "detail": parked}
                 if QA_FINDINGS_TAG in _card_tags(card):
                     return {**row, "skipped": "qa-findings-card"}
-                managed = (await _epic_managed(board, platform, card, questions, holds_cell)
+                unknown_owner: list = []
+                managed = (await _epic_managed(board, platform, card, questions, holds_cell, unknown_owner)
                            if intake_live else None)
                 if managed:
                     return {**row, "skipped": "epic-managed-by-intake", "detail": managed}
                 path, payload = dispatch_payload(
                     {**card, "agent_slug": agent_slug, "workflow_slug": ""},
-                    # the brief follows whether intake owns THIS epic (managed is falsy here, since
-                    # an owned epic was skipped above), not the workspace-wide intake_live flag
-                    build_driver_input(card, summary, intake_live=bool(managed), facts=facts),
+                    # the brief follows whether intake owns THIS epic, not the workspace-wide
+                    # intake_live flag; an unreadable ownership check keeps the no-fan-out brief
+                    build_driver_input(card, summary, intake_live=bool(managed or unknown_owner),
+                                       facts=facts),
                     default_target_slug=default_target_slug)
                 if dry_run:
                     holds, _mode, err, capped = await dry_holds
@@ -1287,12 +1289,14 @@ def _dossier_summary(card: dict, facts: dict, min_idle: float) -> dict:
     return summary
 
 
-async def _epic_managed(board: BoardClient, platform, card: dict, questions: dict, holds_cell: dict) -> str | None:
+async def _epic_managed(board: BoardClient, platform, card: dict, questions: dict, holds_cell: dict,
+                        unknown: list | None = None) -> str | None:
     """Why Kanban Motion intake owns this In Progress parent, or None when the Project Manager
     should drive it. Intake owns an epic that has a child in flight or a dispatchable child and
     that intake itself would continue (same eligibility as ``sweep_planned``), so the two never
     both dispatch one epic and never both leave it alone. Any doubt returns None: a parent that
-    cannot be judged goes to the Project Manager as before."""
+    cannot be judged goes to the Project Manager as before (``unknown`` gets an entry so the caller
+    can keep the no-fan-out brief while ownership is not confirmed)."""
     ids = card.get("child_cards") or []
     if _status_key(card) != "in progress" or not ids:
         return None
@@ -1305,10 +1309,16 @@ async def _epic_managed(board: BoardClient, platform, card: dict, questions: dic
                 holds_cell["holds"] = info["holds"] if info.get("mode") == "enforce" else {}
             except Exception:
                 holds_cell["holds"] = {}
+        read_warnings: list[str] = []
         plan = await _pick_child(board, platform, ids, held=lambda i: holds_cell["holds"].get(_norm_id(i)),
-                                 default_coder=None, sem=asyncio.Semaphore(PLANNED_CONCURRENCY), warnings=[])
+                                 default_coder=None, sem=asyncio.Semaphore(PLANNED_CONCURRENCY),
+                                 warnings=read_warnings)
+        if read_warnings and unknown is not None:  # an unreadable child: ownership is not confirmed
+            unknown.append(True)
     except Exception:
         log.warning("attention sweep: epic ownership check failed for %s", card.get("page_id"), exc_info=True)
+        if unknown is not None:
+            unknown.append(True)
         return None
     if plan.get("in_flight_child"):
         return f"{plan['no_dispatch']} (intake advances this epic)"

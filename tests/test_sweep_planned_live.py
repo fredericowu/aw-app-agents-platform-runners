@@ -560,6 +560,10 @@ def test_attention_skips_an_epic_whose_child_is_in_flight_and_unreadable_childre
     b.card = lambda pid, with_content=True: (_ for _ in ()).throw(RuntimeError("503")) if pid == "Ec0" else real(pid, with_content)
     out, plat = _attention(b)
     assert out["results"][0].get("run_id")
+    # ownership unknown (child unreadable): the PM must NOT be told to fan out the children
+    sent = str(plat.dispatched[0][1])
+    assert "do not dispatch its Backlog or Ready children yourself" in sent
+    assert "dispatch every open Backlog or Ready" not in sent
 
 
 def test_the_intake_driver_brief_does_not_tell_the_pm_to_dispatch_children():
