@@ -1066,6 +1066,8 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
             "agent_id": body.get("agent_id"),
             "allowed_tools": body.get("allowed_tools"),
             "disallowed_tools": body.get("disallowed_tools"),
+            # Allowlist of built-in tools; None (absent) != [] (no built-ins).
+            "builtin_tools": body.get("builtin_tools"),
             "append_system_prompt": body.get("append_system_prompt"),
             "extra_args": body.get("extra_args"),
             "notion_task_id": body.get("notion_task_id"),
