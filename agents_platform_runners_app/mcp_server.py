@@ -3614,6 +3614,23 @@ async def _workspace_restart_tool(c: httpx.AsyncClient, name: str, args: dict) -
     return _ok(r.json())
 
 
+_ASK_KEYS: dict[tuple[str, str], tuple[str, float]] = {}
+_ASK_KEY_WINDOW_S = 600.0
+
+
+def _ask_human_idempotency_key(run_id: str, question: str) -> str:
+    """Stable key for retries of one ask_human call (see the call site)."""
+    now = time.monotonic()
+    for k in [k for k, (_, t0) in _ASK_KEYS.items() if now - t0 > _ASK_KEY_WINDOW_S]:
+        del _ASK_KEYS[k]
+    hit = _ASK_KEYS.get((run_id, question))
+    if hit:
+        return hit[0]
+    key = uuid.uuid4().hex
+    _ASK_KEYS[(run_id, question)] = (key, now)
+    return key
+
+
 async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[TextContent]:
     args = arguments or {}
     async with httpx.AsyncClient(timeout=120, headers=AUTH_HEADERS,
@@ -3896,8 +3913,20 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             question = (args.get("question") or "").strip()
             if not question:
                 return _err(400, "question is required")
-            r = await c.post(f"{BASE}/api/telegram/question",
-                             json={"run_id": own_run_id, "question": question})
+            # Authenticated, idempotent raise route. The key is minted on the
+            # first attempt and reused for any retry of the same ask (same run
+            # and text) within the window, measured from that first attempt, so
+            # a retry never straddles a clock boundary. A genuine re-ask after
+            # the window gets a fresh key and a fresh question.
+            idem = _ask_human_idempotency_key(own_run_id, question)
+            r = await c.post(f"{BASE}/api/human-questions",
+                             json={"run_id": own_run_id, "question": question,
+                                   "idempotency_key": idem})
+            if r.status_code == 405:
+                # AP-MT older than the raise route (rollout window only; 405
+                # means "no such route", unlike 404 which means "not your run").
+                r = await c.post(f"{BASE}/api/telegram/question",
+                                 json={"run_id": own_run_id, "question": question})
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "mark_flow_done":
             own_run_id = _caller_run_id(args)
