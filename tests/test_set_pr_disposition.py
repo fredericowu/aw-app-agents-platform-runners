@@ -59,7 +59,7 @@ def test_valid_in_flight_injects_caller_run_id(monkeypatch):
                 closer_run_id="spoofed")
     assert out == {"ok": True}
     (req,) = seen
-    assert req.url.path == "/api/github/pr-disposition"
+    assert req.url.path == "/api/github/set-pr-disposition"
     assert json.loads(req.content) == {"pr_url": PR, "disposition": "in_flight",
                                        "closer_run_id": "run-closer-1"}
 
@@ -115,3 +115,15 @@ def test_upstream_404_says_endpoint_not_deployed(monkeypatch):
     out = _call(monkeypatch, lambda r: httpx.Response(404, text="Not Found"),
                 pr_url=PR, disposition="in_flight")
     assert out["status"] == 404 and "not deployed" in out["message"] and "Nothing was recorded" in out["message"]
+
+
+def test_head_sha_is_forwarded_when_given(monkeypatch):
+    seen = []
+    _call(monkeypatch, _ok_handler(seen), pr_url=PR, disposition="parked",
+          park_reason="release_gate", head_sha="abc123")
+    assert json.loads(seen[0].content)["head_sha"] == "abc123"
+
+
+def test_non_string_pr_url_is_a_400_not_a_crash(monkeypatch):
+    out = _call(monkeypatch, _ok_handler([]), pr_url=5, disposition="in_flight")
+    assert out["error"] and out["status"] == 400 and "pr_url" in out["message"]

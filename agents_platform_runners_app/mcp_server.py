@@ -2394,7 +2394,9 @@ async def _list_tools() -> list[Tool]:
                                          "disposition": {"type": "string", "enum": ["in_flight", "parked"]},
                                          "park_reason": {"type": "string", "enum": list(_PARK_REASONS)},
                                          "blocking_card": {"type": "string",
-                                                           "description": "Kanban card id blocking the PR; required for reviewer_infra and base_red."}},
+                                                           "description": "Kanban card id blocking the PR; required for reviewer_infra and base_red."},
+                                         "head_sha": {"type": "string",
+                                                      "description": "Head commit SHA of the PR you are looking at. Pass it when parking so the park clears on the next commit."}},
                           "required": ["pr_url", "disposition"]}),
         Tool(name="detach_pr_from_target",
              description="Remove a PR URL from a Target.",
@@ -2906,7 +2908,8 @@ _PR_URL_RE = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+/?$")
 
 def _pr_disposition_body(args: dict, run_id: str | None) -> tuple[dict, str | None]:
     """Validate set_pr_disposition args client-side; returns (body, problem)."""
-    pr_url = (args.get("pr_url") or "").strip()
+    raw_pr_url = args.get("pr_url")
+    pr_url = raw_pr_url.strip() if isinstance(raw_pr_url, str) else ""
     if not _PR_URL_RE.match(pr_url):
         return {}, "pr_url must be a GitHub pull URL like https://github.com/<owner>/<repo>/pull/<n>"
     disposition = args.get("disposition")
@@ -2924,6 +2927,8 @@ def _pr_disposition_body(args: dict, run_id: str | None) -> tuple[dict, str | No
         body["park_reason"] = reason
     if args.get("blocking_card"):
         body["blocking_card"] = args["blocking_card"]
+    if isinstance(args.get("head_sha"), str) and args["head_sha"].strip():
+        body["head_sha"] = args["head_sha"].strip()
     if run_id:
         body["closer_run_id"] = run_id
     return body, None
@@ -4801,9 +4806,9 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             body, problem = _pr_disposition_body(args, _caller_run_id(args))
             if problem:
                 return _err(400, problem)
-            r = await c.post(f"{BASE}/api/github/pr-disposition", json=body)
+            r = await c.post(f"{BASE}/api/github/set-pr-disposition", json=body)
             if r.status_code == 404:
-                return _err(404, "AP-MT has no /api/github/pr-disposition endpoint yet "
+                return _err(404, "AP-MT has no /api/github/set-pr-disposition endpoint yet "
                                  "(PR-unstick 2/6 not deployed). Nothing was recorded. "
                                  f"Upstream said: {r.text}")
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
