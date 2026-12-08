@@ -529,10 +529,15 @@ def test_attention_skips_an_epic_intake_manages_and_drives_one_it_does_not():
     ks[0]["status"] = ks[1]["status"] = "Done"  # nothing left for intake: the PM closes it
     out, plat = _attention(AttnBoard(pr, ks))
     assert out["results"][0].get("run_id") and plat.dispatched
+    # intake is live workspace-wide but does not own this epic: the PM brief must let it dispatch
+    sent = str(plat.dispatched[0][1])
+    assert "dispatch every open Backlog or Ready" in sent
+    assert "do not dispatch its Backlog or Ready children yourself" not in sent
     pr2 = dict(pr, tags=["decision"])  # intake would not touch it: the PM must
     ks[0]["status"] = "Backlog"
     out, plat = _attention(AttnBoard(pr2, ks))
     assert out["results"][0].get("run_id")
+    assert "dispatch every open Backlog or Ready" in str(plat.dispatched[0][1])
 
 
 def test_attention_leaves_every_epic_to_the_pm_until_live_intake_is_enabled():
@@ -555,6 +560,10 @@ def test_attention_skips_an_epic_whose_child_is_in_flight_and_unreadable_childre
     b.card = lambda pid, with_content=True: (_ for _ in ()).throw(RuntimeError("503")) if pid == "Ec0" else real(pid, with_content)
     out, plat = _attention(b)
     assert out["results"][0].get("run_id")
+    # ownership unknown (child unreadable): the PM must NOT be told to fan out the children
+    sent = str(plat.dispatched[0][1])
+    assert "do not dispatch its Backlog or Ready children yourself" in sent
+    assert "dispatch every open Backlog or Ready" not in sent
 
 
 def test_the_intake_driver_brief_does_not_tell_the_pm_to_dispatch_children():

@@ -203,8 +203,9 @@ def test_live_dispatch_uses_short_brief_with_facts_and_epic_line():
     assert "hours_since_last_run" in text and "Blocker handling starts with qa_search" not in text
     assert kd._DRIVER_BRIEF_EPIC in text
     plat = Platform({"running": [[_entry("a")]]})
-    _go(plat, intake_live=True)
-    assert kd._DRIVER_BRIEF_EPIC_INTAKE in plat.dispatched[0][1]["input"]["input"]
+    _go(plat, intake_live=True)  # intake live but not owning this card: the PM keeps the epic line
+    sent = plat.dispatched[0][1]["input"]["input"]
+    assert kd._DRIVER_BRIEF_EPIC in sent and kd._DRIVER_BRIEF_EPIC_INTAKE not in sent
 
 
 def test_gate_brief_is_unchanged_by_the_new_parameter():
