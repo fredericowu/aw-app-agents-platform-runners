@@ -672,6 +672,9 @@ CLI_SPECS: dict[str, dict] = {
         "allowed_tools_flag": "--allowed-tools",
         "disallowed_tools_flag": "--disallowed-tools",
         "tools_flag_style": "csv",          # --allowed-tools a,b,c
+        # Allowlist of BUILT-IN tools (--tools "" = none, --tools Read,Grep =
+        # exactly those). MCP tools are not governed. None on every other CLI.
+        "builtin_tools_flag": "--tools",
         "append_system_prompt_flag": "--append-system-prompt",
         # Same value, read from a file instead of an argv string — the form
         # that keeps a large system prompt + skill set off the kernel's
@@ -2277,6 +2280,26 @@ def _isolated_run_paths(spec: dict, run_id: str, direct_home_mount: bool) -> tup
     return isolated_base / isolated_rel, isolated_rel, f"/home/ubuntu/{isolated_rel}"
 
 
+def _builtin_tools_args(job: dict, spec: dict) -> list[str]:
+    """Render ``job["builtin_tools"]`` as the CLI's built-in-tool allowlist.
+
+    ``None`` (absent) = no flag, today's behaviour. ``[]`` MUST emit
+    ``--tools ""`` (no built-ins), which is why this does not reuse
+    ``_tool_flags``: that drops empty lists. A CLI with no such flag fails the
+    job loudly instead of running unrestricted.
+    """
+    tools = job.get("builtin_tools")
+    if tools is None:
+        return []
+    flag = spec.get("builtin_tools_flag")
+    if not flag:
+        raise ValueError(
+            f"builtin_tools is set but cli {job.get('cli') or 'claude'!r} has no "
+            "built-in tools allowlist flag; refusing to run unrestricted"
+        )
+    return [flag, ",".join(tools)]
+
+
 def _append_system_prompt_args(job: dict, spec: dict) -> list[str]:
     """Render this job's system prompt as CLI args — by FILE where possible.
 
@@ -2370,6 +2393,7 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
     if cli not in CLI_SPECS:
         cli = "claude"
     spec = CLI_SPECS[cli]
+    builtin_tools_argv = _builtin_tools_args(job, spec)  # raises on a CLI without the flag
     image = f"{REGISTRY}/{IMAGE_PREFIX}-{spec.get('image_suffix', cli)}:{DEFAULT_TAG}"
 
     run_id = job["run_id"]
@@ -2893,6 +2917,7 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
 
     argv += _tool_flags(job.get("allowed_tools") or [], spec.get("allowed_tools_flag"))
     argv += _tool_flags(job.get("disallowed_tools") or [], spec.get("disallowed_tools_flag"))
+    argv += builtin_tools_argv
     argv += _append_system_prompt_args(job, spec)
     if mcp_config_container_path:
         argv += [spec["mcp_config_flag"], mcp_config_container_path]
@@ -3383,6 +3408,7 @@ def _build_warm_kwargs_claude(job: dict, epoch_hash: str, redis_url: str, client
     disallowed = job.get("disallowed_tools") or []
     if disallowed:
         claude_argv += ["--disallowed-tools", ",".join(disallowed)]
+    claude_argv += _builtin_tools_args(job, spec)
     # Same file-vs-inline resolution the cold path uses — shared, because a
     # warm container's `docker run` argv hits the identical per-argument
     # execve limit (see MAX_ARG_STRLEN). A warm spawn that E2BIGs takes out
@@ -3518,7 +3544,13 @@ def _dispatch_warm_turn(client, job: dict, redis_url: str, r=None) -> None:
         agent_model = launch_model(cli, model, extra_args)
         # Claude keeps its launch arguments for the process lifetime.
         # Reuse only if the requested model and argument overrides still match.
-        launch_key = json.dumps([model, extra_args]).encode()
+        key_parts = [model, extra_args]
+        # --tools is fixed at container start too. Append only when set, so
+        # unrestricted agents keep their existing key (no mass recycle), while
+        # None, [] and a list each map to a distinct key.
+        if job.get("builtin_tools") is not None:
+            key_parts.append({"builtin_tools": list(job["builtin_tools"])})
+        launch_key = json.dumps(key_parts).encode()
         epoch = f"{epoch}:{hashlib.sha256(launch_key).hexdigest()}"
 
     image = f"{REGISTRY}/{IMAGE_PREFIX}-{cli}:{DEFAULT_TAG}"
