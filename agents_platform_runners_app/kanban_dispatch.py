@@ -1030,6 +1030,19 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     lookup = asyncio.ensure_future(_fetch_questions()) if cards else None
     sem = asyncio.Semaphore(ATTENTION_CONCURRENCY)
     holds_cell: dict = {}
+    # Intake only dispatches an epic's next child while the WIP brake and the 24h budget are open
+    # (and a braked workflow tick never calls sweep_planned). Read once per pass, only when intake
+    # is live (otherwise attention reads no lane counts at all), as a future started with the pass
+    # so the provisional-ledger timer covers it and a slow read can never push the pass past the
+    # route deadline. A read that does not finish in time counts as blocked (fails closed).
+    async def _read_brake() -> str | None:
+        try:
+            return _intake_block_reason(*await asyncio.wait_for(
+                _intake_brake(board, now=datetime.now(timezone.utc)), ATTENTION_QUESTIONS_TIMEOUT_S))
+        except Exception as exc:  # incl. timeout: an unread brake never opens intake
+            return f"WIP brake: brake read failed: {type(exc).__name__}: {str(exc)[:200]}"
+
+    brake = asyncio.ensure_future(_read_brake()) if intake_live and cards else None
 
     async def _read_dry_holds() -> tuple[dict, str | None, str | None, bool]:
         # Dry run only: the READ-ONLY hold list (never card_size, which records a hold).
@@ -1084,8 +1097,13 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                 if QA_FINDINGS_TAG in _card_tags(card):
                     return {**row, "skipped": "qa-findings-card"}
                 unknown_owner: list = []
-                managed = (await _epic_managed(board, platform, card, questions, holds_cell, unknown_owner)
+                braked: list = []
+                intake_block = (await brake) if brake else None
+                managed = (await _epic_managed(board, platform, card, questions, holds_cell, unknown_owner,
+                                               intake_block=intake_block, braked=braked)
                            if intake_live else None)
+                if braked:  # handed to the Project Manager because intake cannot dispatch it now
+                    row["intake_blocked"] = intake_block
                 if managed:
                     return {**row, "skipped": "epic-managed-by-intake", "detail": managed}
                 path, payload = dispatch_payload(
@@ -1139,6 +1157,8 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
         _, holds_mode, holds_error, holds_capped = await dry_holds
         out["size_holds"] = {"mode": holds_mode, **({"error": holds_error} if holds_error else {}),
                              **({"capped": True} if holds_capped else {})}
+    if intake_live:
+        out["intake_block"] = (await brake) if brake else None
     if dry_run:
         out["reping"] = False
         out["intake_live"] = intake_live
@@ -1290,13 +1310,17 @@ def _dossier_summary(card: dict, facts: dict, min_idle: float) -> dict:
 
 
 async def _epic_managed(board: BoardClient, platform, card: dict, questions: dict, holds_cell: dict,
-                        unknown: list | None = None) -> str | None:
+                        unknown: list | None = None, *, intake_block: str | None = None,
+                        braked: list | None = None) -> str | None:
     """Why Kanban Motion intake owns this In Progress parent, or None when the Project Manager
     should drive it. Intake owns an epic that has a child in flight or a dispatchable child and
     that intake itself would continue (same eligibility as ``sweep_planned``), so the two never
     both dispatch one epic and never both leave it alone. Any doubt returns None: a parent that
     cannot be judged goes to the Project Manager as before (``unknown`` gets an entry so the caller
-    can keep the no-fan-out brief while ownership is not confirmed)."""
+    can keep the no-fan-out brief while ownership is not confirmed). While ``intake_block`` (the
+    WIP brake or the 24h budget, read once by the caller) stops intake, an epic with only a
+    dispatchable child is not intake's this tick: it returns None and ``braked`` gets an entry, so
+    the Project Manager drives it with the standard brief. A child already in flight stays intake's."""
     ids = card.get("child_cards") or []
     if _status_key(card) != "in progress" or not ids:
         return None
@@ -1323,6 +1347,10 @@ async def _epic_managed(board: BoardClient, platform, card: dict, questions: dic
     if plan.get("in_flight_child"):
         return f"{plan['no_dispatch']} (intake advances this epic)"
     if plan.get("dispatch"):
+        if intake_block:
+            if braked is not None:
+                braked.append(True)
+            return None
         return f"next child {plan['dispatch']['title']!r} (intake dispatches it)"
     return None
 
@@ -1875,6 +1903,45 @@ async def intake_spend(board: BoardClient, *, now: datetime | None = None) -> di
     return {"tokens": total, "cards": len(cards)}
 
 
+async def _intake_brake(board: BoardClient, *, now: datetime, wip_threshold: int = PLANNED_WIP_THRESHOLD,
+                        token_budget_24h: int = PLANNED_TOKEN_BUDGET_24H) -> tuple[dict, dict]:
+    """The WIP brake and the 24h token budget as ``(wip, budget)`` dicts, each with ``blocked``.
+    One lane-count read and one journal read. Fails closed: a truncated or unreadable lane count
+    blocks, and so does an unreadable budget journal. Shared by ``sweep_planned`` and the attention
+    sweep so both judge "intake is blocked" the same way."""
+    wip: dict = {"threshold": wip_threshold}
+    try:
+        counts = await asyncio.to_thread(board.lane_counts)
+        total = int(counts.get("total", int(counts.get("need_human", 0)) + int(counts.get("in_progress", 0))))
+        wip.update(need_human=counts.get("need_human"), in_progress=counts.get("in_progress"),
+                   total=total, truncated=bool(counts.get("truncated")))
+        if wip["truncated"]:
+            wip.update(blocked=True, reason="lane count truncated: fails closed")
+        else:
+            wip["blocked"] = total > wip_threshold
+            if wip["blocked"]:
+                wip["reason"] = f"Need Human + In Progress = {total} > {wip_threshold}"
+    except Exception as exc:  # fail closed: an unreadable count never opens the brake
+        wip.update(blocked=True, reason=f"lane counts unreadable: {str(exc)[:200]}")
+
+    budget: dict = {"limit": token_budget_24h, "window_hours": PLANNED_BUDGET_WINDOW_H}
+    try:
+        spent = await intake_spend(board, now=now)
+        budget.update(spent, checked=True, blocked=spent["tokens"] >= token_budget_24h)
+        if budget["blocked"]:
+            budget["reason"] = f"{spent['tokens']} tokens in the last 24h >= budget {token_budget_24h}"
+    except Exception as exc:  # fail closed: an unreadable journal never opens the budget
+        budget.update(blocked=True, checked=False,
+                      reason=f"budget unreadable: {type(exc).__name__}: {str(exc)[:200]}")
+    return wip, budget
+
+
+def _intake_block_reason(wip: dict, budget: dict) -> str | None:
+    """Why intake dispatches nothing this tick (WIP brake first, then budget), or None."""
+    return (f"WIP brake: {wip.get('reason')}" if wip["blocked"]
+            else f"token budget: {budget.get('reason')}" if budget["blocked"] else None)
+
+
 async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
                         dry_run: bool = True, plan_slug: str | None = None,
                         iteration_plan_slug: str | None = None,
@@ -1934,32 +2001,10 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
         iteration_id = found[0]
     now = now or datetime.now(timezone.utc)
     max_parents = max(1, min(int(max_parents), PLANNED_HARD_MAX_PARENTS))
-    # 1. WIP brake: lane counts first, once, before anything else is read or moved.
-    wip: dict = {"threshold": wip_threshold}
-    try:
-        counts = await asyncio.to_thread(board.lane_counts)
-        total = int(counts.get("total", int(counts.get("need_human", 0)) + int(counts.get("in_progress", 0))))
-        wip.update(need_human=counts.get("need_human"), in_progress=counts.get("in_progress"),
-                   total=total, truncated=bool(counts.get("truncated")))
-        if wip["truncated"]:
-            wip.update(blocked=True, reason="lane count truncated: fails closed")
-        else:
-            wip["blocked"] = total > wip_threshold
-            if wip["blocked"]:
-                wip["reason"] = f"Need Human + In Progress = {total} > {wip_threshold}"
-    except Exception as exc:  # fail closed: an unreadable count never opens the brake
-        wip.update(blocked=True, reason=f"lane counts unreadable: {str(exc)[:200]}")
-
-    # 2. 24h token budget, from intake's own dispatch journal.
-    budget: dict = {"limit": token_budget_24h, "window_hours": PLANNED_BUDGET_WINDOW_H}
-    try:
-        spent = await intake_spend(board, now=now)
-        budget.update(spent, checked=True, blocked=spent["tokens"] >= token_budget_24h)
-        if budget["blocked"]:
-            budget["reason"] = f"{spent['tokens']} tokens in the last 24h >= budget {token_budget_24h}"
-    except Exception as exc:  # fail closed: an unreadable journal never opens the budget
-        budget.update(blocked=True, checked=False,
-                      reason=f"budget unreadable: {type(exc).__name__}: {str(exc)[:200]}")
+    # 1+2. WIP brake (lane counts, once, before anything else is read or moved) and the 24h
+    # token budget: the same read attention uses, so the two cannot disagree on the rules.
+    wip, budget = await _intake_brake(board, now=now, wip_threshold=wip_threshold,
+                                      token_budget_24h=token_budget_24h)
 
     caps = {"max_parents_per_tick": max_parents, "hard_max_parents": PLANNED_HARD_MAX_PARENTS,
             "max_dispatches_per_tick": max_dispatches, "one_child_in_flight_per_parent": True,
@@ -2060,8 +2105,7 @@ async def sweep_planned(board: BoardClient, platform: PlatformClient, *,
 
     await asyncio.gather(*(_child_plan_safe(r) for r in eligible))
 
-    block = (f"WIP brake: {wip.get('reason')}" if wip["blocked"]
-             else f"token budget: {budget.get('reason')}" if budget["blocked"] else None)
+    block = _intake_block_reason(wip, budget)
     pulls = dispatches = 0
     # continuation first: finish what is already started, then spend what is left on new pulls
     for r in (x for x in cont_rows if x.get("decision") == "would-continue"):
