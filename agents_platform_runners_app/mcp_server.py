@@ -224,6 +224,33 @@ AUTH_HEADERS = {"Authorization": f"Bearer {_TOKEN}"} if _TOKEN else {}
 _LAST_GOOD_AGENTS: list[dict] = []
 _LAST_GOOD_WORKFLOWS: list[dict] = []
 
+
+_TEMPLATE_VAR_RE = re.compile(r"\{([^{}]*)\}")
+
+
+def _static_default_target(workflow: dict | None) -> str | None:
+    """The Target a workflow files runs under when the caller names none.
+
+    A workflow row carries ``graph.target = {"template": "<str>"}``. The
+    template is a *static default* when every ``{var}`` placeholder in it is
+    ``slug`` (so a constant like ``"knowledge-search"``): AP-MT resolves it
+    with no PR metadata. Returns the rendered slug, else None. Mirrors the
+    rule in AP-MT ``backend/app/core/run_targets.py``; anything unexpected
+    (no graph, non-dict target, non-str/empty template, other variables)
+    means "no static default" so the caller keeps today's behaviour.
+    """
+    if not isinstance(workflow, dict):
+        return None
+    graph = workflow.get("graph")
+    target = graph.get("target") if isinstance(graph, dict) else None
+    template = target.get("template") if isinstance(target, dict) else None
+    if not isinstance(template, str) or not template.strip():
+        return None
+    if any(v.strip() != "slug" for v in _TEMPLATE_VAR_RE.findall(template)):
+        return None
+    rendered = _TEMPLATE_VAR_RE.sub(str(workflow.get("slug") or ""), template).strip()
+    return rendered or None
+
 INSTRUCTIONS = """\
 You are connected to the **Agents Platform** — a local control plane for
 defining, running and observing AI agents + multi-agent workflows.
@@ -667,20 +694,23 @@ async def _list_tools() -> list[Tool]:
                           "**Redirect the callback (`call_me_back_on`):** same as "
                           "`run_agent_async` — pass a session_id to wake THAT session instead "
                           "of your own once this workflow finishes.\n\n"
-                          "**`target_slug` is REQUIRED.** Create a Target first with "
-                          "`create_target` if none exists. Calls without `target_slug` "
-                          "are rejected with a 400 error."),
+                          "**`target_slug`** names the Target this run delivers against. "
+                          "Create one first with `create_target` if none exists. "
+                          "Optional only for a workflow that declares a static default "
+                          "Target (see the `workflow_<slug>` tool description): omit it "
+                          "and AP-MT files the run under that default; otherwise AP-MT "
+                          "rejects the call with a 400 naming the missing Target."),
              inputSchema={"type": "object",
                           "properties": {"slug": {"type": "string"},
                                          "input": {"type": "string"},
                                          "target_slug": {"type": "string",
-                                                         "description": "Slug of the Target this run is delivering against. REQUIRED."},
+                                                         "description": "Slug of the Target this run is delivering against. Omit only for a workflow with a static default Target."},
                                          "target_id": {"type": ["string", "null"]},
                                          "call_me_back": {"type": "boolean", "default": True,
                                                           "description": "Default true: when this workflow finishes, your own session gets woken up with its result and replies down your own channel automatically. Set false for pure fire-and-forget."},
                                          "call_me_back_on": {"type": ["string", "null"],
                                                              "description": "Optional session_id to redirect the callback to instead of your own session."}},
-                          "required": ["slug", "input", "target_slug"]}),
+                          "required": ["slug", "input"]}),
         Tool(name="run_monitor_async",
              description=("Run a raw shell command in the background, isolated in its own "
                           "docker container, with NO LLM in the loop — and get woken back up "
@@ -2871,12 +2901,24 @@ async def _list_tools() -> list[Tool]:
                          "required": ["input", "target_slug"]},
         ))
     for w in workflows:
+        default_target = _static_default_target(w)
+        if default_target:
+            target_note = (f"**Default Target: `{default_target}`** — `target_slug` is "
+                           f"optional; pass it only to file the run under a specific "
+                           f"delivery.")
+            target_desc = (f"Slug of the Target this run delivers against. Optional: "
+                           f"defaults to `{default_target}`.")
+            required = ["input"]
+        else:
+            target_note = ("**`target_slug` is REQUIRED** — create a Target first with "
+                           "`create_target` if none exists. Calls without it are rejected.")
+            target_desc = "Slug of the Target this run delivers against. REQUIRED."
+            required = ["input", "target_slug"]
         dynamic.append(Tool(
             name=f"workflow_{w['slug'].replace('-', '_')}",
             description=(f"Run workflow **{w['name']}** ({w['kind']}) and wait for "
                          f"completion. {w['description']}\n\n"
-                         f"**`target_slug` is REQUIRED** — create a Target first with "
-                         f"`create_target` if none exists. Calls without it are rejected.\n\n"
+                         f"{target_note}\n\n"
                          f"Equivalent to `run_workflow_async`(slug={w['slug']!r}) + poll. "
                          f"If `graph.max_hops` / `graph.max_tokens` are set, the run "
                          f"may stop gracefully with `output.limit_reached`."),
@@ -2884,9 +2926,9 @@ async def _list_tools() -> list[Tool]:
                          "properties": {
                              "input": {"type": "string"},
                              "target_slug": {"type": "string",
-                                             "description": "Slug of the Target this run delivers against. REQUIRED."},
+                                             "description": target_desc},
                          },
-                         "required": ["input", "target_slug"]},
+                         "required": required},
         ))
 
     return static + dynamic
@@ -3709,8 +3751,9 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             r = await c.post(f"{BASE}{path}", json=body)
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "run_workflow_async":
-            if not args.get("target_slug") and not args.get("target_id"):
-                return _err(400, "target_slug is required. Use list_targets to find an existing Target or create_target to make one, then pass target_slug.")
+            # No client-side Target check: a workflow with a static default
+            # Target resolves it server-side, and for any other AP-MT's own 400
+            # names the missing Target (returned unchanged below).
             body = {"input": {"input": args["input"]}}
             if args.get("target_id"):
                 body["target_id"] = args["target_id"]
@@ -5002,9 +5045,15 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             run = await _poll_run(c, r.json()["run_id"])
             return _ok(run)
         if name.startswith("workflow_"):
-            if not args.get("target_slug") and not args.get("target_id"):
-                return _err(400, "target_slug is required. Use list_targets to find an existing Target or create_target to make one, then pass target_slug.")
             slug = _slug_from("workflow_", name)
+            if not args.get("target_slug") and not args.get("target_id"):
+                # A workflow with a static default Target lets AP-MT resolve it.
+                # Judged from the last tools/list poll (no extra lookup per call);
+                # a cold cache or unknown slug keeps today's client-side 400.
+                known = next((w for w in _LAST_GOOD_WORKFLOWS
+                              if w.get("slug") == slug), None)
+                if not _static_default_target(known):
+                    return _err(400, "target_slug is required. Use list_targets to find an existing Target or create_target to make one, then pass target_slug.")
             body = {"input": {"input": args.get("input", "")}}
             if args.get("target_slug"):
                 body["target_slug"] = args["target_slug"]
