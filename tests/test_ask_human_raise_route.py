@@ -45,7 +45,7 @@ def test_posts_to_the_authenticated_route_with_a_key(monkeypatch):
 
 
 def test_key_is_stable_for_a_retry_and_differs_per_question(monkeypatch):
-    monkeypatch.setattr(mcp_server.time, "time", lambda: 1_000_000.0)
+    mcp_server._ASK_KEYS.clear()
     a, _ = _run(monkeypatch, _ok)
     b, _ = _run(monkeypatch, _ok)
     c, _ = _run(monkeypatch, _ok, question="another?")
@@ -65,3 +65,33 @@ def test_404_is_not_run_ownership_so_never_falls_back(monkeypatch):
     seen, out = _run(monkeypatch, lambda req: httpx.Response(404, json={"detail": "run not found"}))
     assert [r.url.path for r in seen] == ["/api/human-questions"]
     assert "404" in out[0].text
+
+
+def test_retry_across_a_clock_boundary_keeps_the_key(monkeypatch):
+    """First attempt just before a 10-minute wall-clock boundary, retry just
+    after it (lost response): same key, so AP-MT replays instead of re-sending."""
+    mcp_server._ASK_KEYS.clear()
+    clock = {"w": 1199.0, "m": 50.0}
+    monkeypatch.setattr(mcp_server.time, "time", lambda: clock["w"])
+    monkeypatch.setattr(mcp_server.time, "monotonic", lambda: clock["m"])
+
+    def timeout(req):
+        raise httpx.ReadTimeout("lost", request=req)
+    try:
+        _run(monkeypatch, timeout)
+    except httpx.ReadTimeout:
+        pass
+    clock["w"], clock["m"] = 1201.0, 52.0
+    seen_ok, _ = _run(monkeypatch, _ok)
+    first = mcp_server._ASK_KEYS[("run-1", "which way?")][0]
+    assert json.loads(seen_ok[0].content)["idempotency_key"] == first
+
+
+def test_a_reask_after_the_window_gets_a_fresh_key(monkeypatch):
+    mcp_server._ASK_KEYS.clear()
+    clock = {"m": 10.0}
+    monkeypatch.setattr(mcp_server.time, "monotonic", lambda: clock["m"])
+    a, _ = _run(monkeypatch, _ok)
+    clock["m"] += mcp_server._ASK_KEY_WINDOW_S + 1
+    b, _ = _run(monkeypatch, _ok)
+    assert json.loads(a[0].content)["idempotency_key"] != json.loads(b[0].content)["idempotency_key"]
