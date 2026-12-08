@@ -64,3 +64,30 @@ def test_cli_without_the_flag_fails_the_job(cli, tmp_path, monkeypatch):
         execute_mod._build_container_kwargs(dict(BASE, cli=cli, builtin_tools=[]))
     # unset stays fine
     execute_mod._build_container_kwargs(dict(BASE, cli=cli))
+
+
+def _warm_epoch(job, monkeypatch):
+    """The epoch_hash _dispatch_warm_turn hands get_or_create (= the reuse key)."""
+    from unittest.mock import MagicMock
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    def fake_get_or_create(**kw):
+        seen["epoch"] = kw["epoch_hash"]
+        raise _Stop
+
+    monkeypatch.setattr(execute_mod.warm_pool, "get_generation", lambda _u: "g1")
+    monkeypatch.setattr(execute_mod.warm_pool, "get_or_create", fake_get_or_create)
+    with pytest.raises(_Stop):
+        execute_mod._dispatch_warm_turn(MagicMock(), dict(BASE, **job), "redis://x/0")
+    return seen["epoch"]
+
+
+def test_warm_launch_key_changes_with_the_allowlist(monkeypatch):
+    none = _warm_epoch({}, monkeypatch)
+    empty = _warm_epoch({"builtin_tools": []}, monkeypatch)
+    read = _warm_epoch({"builtin_tools": ["Read"]}, monkeypatch)
+    assert len({none, empty, read}) == 3
+    assert _warm_epoch({"builtin_tools": None}, monkeypatch) == none

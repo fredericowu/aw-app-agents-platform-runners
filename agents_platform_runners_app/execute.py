@@ -3544,7 +3544,13 @@ def _dispatch_warm_turn(client, job: dict, redis_url: str, r=None) -> None:
         agent_model = launch_model(cli, model, extra_args)
         # Claude keeps its launch arguments for the process lifetime.
         # Reuse only if the requested model and argument overrides still match.
-        launch_key = json.dumps([model, extra_args]).encode()
+        key_parts = [model, extra_args]
+        # --tools is fixed at container start too. Append only when set, so
+        # unrestricted agents keep their existing key (no mass recycle), while
+        # None, [] and a list each map to a distinct key.
+        if job.get("builtin_tools") is not None:
+            key_parts.append({"builtin_tools": list(job["builtin_tools"])})
+        launch_key = json.dumps(key_parts).encode()
         epoch = f"{epoch}:{hashlib.sha256(launch_key).hexdigest()}"
 
     image = f"{REGISTRY}/{IMAGE_PREFIX}-{cli}:{DEFAULT_TAG}"
