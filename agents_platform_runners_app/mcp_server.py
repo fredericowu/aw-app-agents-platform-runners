@@ -2380,6 +2380,24 @@ async def _list_tools() -> list[Tool]:
                                          "ci_status": {"type": "string", "enum": ["passing", "failing", "pending"]},
                                          "notes": {"type": "string"}},
                           "required": ["slug", "url"]}),
+        Tool(name="set_pr_disposition",
+             description=("Record a Dev Team PR's disposition on AP-MT's wake ledger: "
+                          "`in_flight` (a closer run is acting on it) or `parked` "
+                          "(deliberately set aside, with a reason from the fixed list). "
+                          "`parked` requires `park_reason`; `reviewer_infra` and "
+                          "`base_red` also require `blocking_card`. Your OWN run id is "
+                          "recorded as closer_run_id automatically. in_flight is only "
+                          "believed while your run chain is still active."),
+             inputSchema={"type": "object",
+                          "properties": {"pr_url": {"type": "string",
+                                                    "description": "https://github.com/<owner>/<repo>/pull/<n>"},
+                                         "disposition": {"type": "string", "enum": ["in_flight", "parked"]},
+                                         "park_reason": {"type": "string", "enum": list(_PARK_REASONS)},
+                                         "blocking_card": {"type": "string",
+                                                           "description": "Kanban card id blocking the PR; required for reviewer_infra and base_red."},
+                                         "head_sha": {"type": "string",
+                                                      "description": "Head commit SHA of the PR you are looking at. Pass it when parking so the park clears on the next commit."}},
+                          "required": ["pr_url", "disposition"]}),
         Tool(name="detach_pr_from_target",
              description="Remove a PR URL from a Target.",
              inputSchema={"type": "object",
@@ -2880,6 +2898,40 @@ async def _list_tools() -> list[Tool]:
 
 def _slug_from(prefix: str, name: str) -> str:
     return name[len(prefix):].replace("_", "-")
+
+
+_PARK_REASONS = ("human_decision_pending", "reviewer_infra", "base_red", "release_gate",
+                 "review_ceiling", "external_author", "fixer_failed")
+_PARK_NEEDS_CARD = ("reviewer_infra", "base_red")
+_PR_URL_RE = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+/pull/\d+/?$")
+
+
+def _pr_disposition_body(args: dict, run_id: str | None) -> tuple[dict, str | None]:
+    """Validate set_pr_disposition args client-side; returns (body, problem)."""
+    raw_pr_url = args.get("pr_url")
+    pr_url = raw_pr_url.strip() if isinstance(raw_pr_url, str) else ""
+    if not _PR_URL_RE.match(pr_url):
+        return {}, "pr_url must be a GitHub pull URL like https://github.com/<owner>/<repo>/pull/<n>"
+    disposition = args.get("disposition")
+    if disposition not in ("in_flight", "parked"):
+        return {}, "disposition must be 'in_flight' or 'parked'"
+    body: dict[str, Any] = {"pr_url": pr_url, "disposition": disposition}
+    if disposition == "parked":
+        reason = args.get("park_reason")
+        if not reason:
+            return {}, "park_reason is required when disposition is 'parked'"
+        if reason not in _PARK_REASONS:
+            return {}, f"park_reason must be one of: {', '.join(_PARK_REASONS)}"
+        if reason in _PARK_NEEDS_CARD and not args.get("blocking_card"):
+            return {}, f"blocking_card is required when park_reason is '{reason}'"
+        body["park_reason"] = reason
+    if args.get("blocking_card"):
+        body["blocking_card"] = args["blocking_card"]
+    if isinstance(args.get("head_sha"), str) and args["head_sha"].strip():
+        body["head_sha"] = args["head_sha"].strip()
+    if run_id:
+        body["closer_run_id"] = run_id
+    return body, None
 
 
 def _ok(data: Any) -> list[TextContent]:
@@ -4747,6 +4799,18 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             if _rid := _caller_run_id(args):
                 body["run_id"] = _rid
             r = await c.post(f"{BASE}/api/targets/{slug}/pr", json=body)
+            return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+        if name == "set_pr_disposition":
+            # closer_run_id is server-side only (never an inputSchema field):
+            # a hallucinated id would let a dead run keep a PR "in_flight".
+            body, problem = _pr_disposition_body(args, _caller_run_id(args))
+            if problem:
+                return _err(400, problem)
+            r = await c.post(f"{BASE}/api/github/set-pr-disposition", json=body)
+            if r.status_code == 404:
+                return _err(404, "AP-MT has no /api/github/set-pr-disposition endpoint yet "
+                                 "(PR-unstick 2/6 not deployed). Nothing was recorded. "
+                                 f"Upstream said: {r.text}")
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "detach_pr_from_target":
             slug = args["slug"]; url = args["url"]
