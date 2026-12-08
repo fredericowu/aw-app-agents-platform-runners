@@ -78,6 +78,12 @@ def _warm_epoch(job, monkeypatch):
         seen["epoch"] = kw["epoch_hash"]
         raise _Stop
 
+    # CI has no `docker` package; _dispatch_warm_turn imports it (and reads
+    # .errors.APIError), so give it a stand-in.
+    import types
+    fake_docker = types.ModuleType("docker")
+    fake_docker.errors = types.SimpleNamespace(APIError=type("APIError", (Exception,), {}))
+    monkeypatch.setitem(sys.modules, "docker", fake_docker)
     monkeypatch.setattr(execute_mod.warm_pool, "get_generation", lambda _u: "g1")
     monkeypatch.setattr(execute_mod.warm_pool, "get_or_create", fake_get_or_create)
     with pytest.raises(_Stop):
