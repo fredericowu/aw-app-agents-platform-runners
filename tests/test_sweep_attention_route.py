@@ -75,3 +75,30 @@ def test_plan_slug_is_forwarded_and_validated(monkeypatch):
     assert got["plan_slug"] is None
     for bad in ("../x", "", 5, "a b"):
         assert c.post("/kanban/sweep-attention", json={"plan_slug": bad}, headers=H).status_code == 422
+
+
+def test_planned_intake_live_is_declared_in_the_schema_and_defaults_off():
+    import json
+
+    schema = json.loads((ROOT / "aw-app.json").read_text(encoding="utf-8"))["config_schema"]["properties"]
+    prop = schema[kd.PLANNED_INTAKE_LIVE_SETTING]
+    assert prop["type"] == "boolean" and prop["default"] is False
+    assert prop["title"] and prop["description"]
+
+
+def test_planned_intake_live_cfg_reaches_sweep_attention(monkeypatch):
+    got = []
+
+    async def fake(board, platform, **kw):
+        got.append(kw["intake_live"])
+        return {"has_work": False, "considered": 0, "dispatched": 0, "dry_run": False, "results": []}
+
+    monkeypatch.setattr(kd, "sweep_attention", fake)
+    cfg = dict(CFG)
+    c = TestClient(build_routes(cfg))
+    c.post("/kanban/sweep-attention", json={}, headers=H)  # unset -> False
+    cfg[kd.PLANNED_INTAKE_LIVE_SETTING] = True  # in-place mutation, as on_config_reloaded does
+    c.post("/kanban/sweep-attention", json={}, headers=H)
+    cfg[kd.PLANNED_INTAKE_LIVE_SETTING] = False
+    c.post("/kanban/sweep-attention", json={}, headers=H)
+    assert got == [False, True, False]

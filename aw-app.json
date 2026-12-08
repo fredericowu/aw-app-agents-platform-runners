@@ -1733,6 +1733,12 @@
         "title": "Kanban sweep interval (s)",
         "description": "Seconds between Ready-card sweeps. Latency is 0 to this, averaging half. 60s is the default because the webhook it replaces was measured at ~50s on a real card and its own code cites up to ~3min worst case \u2014 so 60s is at worst a wash. Lower costs Notion API calls against a ~3 req/s pace; 30s is safe if latency starts to matter."
       },
+      "planned_intake_live": {
+        "type": "boolean",
+        "default": false,
+        "title": "Planned intake live",
+        "description": "Hand In Progress epics over to Planned intake. When ON: the attention sweep skips In Progress epics that Planned intake manages (reason epic-managed-by-intake), and the Project Manager driver brief stops telling the driver to dispatch an epic's children. OFF by default on purpose: nothing changes until the Product Owner decides to enable it. Read on every sweep-attention call, so it takes effect on the next Kanban Motion tick \u2014 no app restart needed."
+      },
       "kanban_sweep_default_applied": {
         "type": "boolean",
         "default": false,
