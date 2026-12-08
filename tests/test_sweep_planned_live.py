@@ -566,6 +566,91 @@ def test_attention_skips_an_epic_whose_child_is_in_flight_and_unreadable_childre
     assert "dispatch every open Backlog or Ready" not in sent
 
 
+OVER = {"need_human": 10, "in_progress": 11, "total": 21, "truncated": False}
+STD = "dispatch every open Backlog or Ready"
+
+
+def _braked_attention(lanes=None, *, in_flight=False, intake_live=True, dry_run=False, lane_error=False):
+    pr, ks = epic(2, pid="E", status="In Progress")
+    if in_flight:
+        ks[0]["status"] = "In Progress"
+    b = AttnBoard(pr, ks)
+    if lanes is not None:
+        b.lanes = lanes
+    if lane_error:
+        b.lane_counts = lambda: (_ for _ in ()).throw(RuntimeError("503"))
+    plat = Platform()
+    out = asyncio.run(kd.sweep_attention(b, plat, intake_live=intake_live, dry_run=dry_run))
+    return out, plat, b
+
+
+@pytest.mark.parametrize("lanes,lane_error,reason", [
+    (OVER, False, "WIP brake: Need Human + In Progress = 21 > 20"),
+    ({"need_human": 1, "in_progress": 1, "total": 2, "truncated": True}, False, "lane count truncated"),
+    (None, True, "lane counts unreadable"),
+])
+def test_attention_hands_an_epic_to_the_pm_while_the_wip_brake_blocks_intake(lanes, lane_error, reason):
+    out, plat, _ = _braked_attention(lanes, lane_error=lane_error)
+    r = out["results"][0]
+    assert r.get("run_id") and not r.get("skipped")
+    assert STD in str(plat.dispatched[0][1])
+    assert reason in r["intake_blocked"] and r["intake_blocked"].startswith("WIP brake")
+    assert out["intake_block"] == r["intake_blocked"]
+
+
+def test_attention_hands_an_epic_to_the_pm_while_the_budget_blocks_intake(monkeypatch):
+    async def spent(board, now=None):
+        return {"tokens": kd.PLANNED_TOKEN_BUDGET_24H, "cards": 3}
+    monkeypatch.setattr(kd, "intake_spend", spent)
+    out, plat, _ = _braked_attention()
+    r = out["results"][0]
+    assert r.get("run_id") and STD in str(plat.dispatched[0][1])
+    assert r["intake_blocked"].startswith("token budget")
+    monkeypatch.setattr(kd, "intake_spend", lambda *a, **k: (_ for _ in ()).throw(OSError("journal")))
+    out, plat, _ = _braked_attention()
+    assert out["results"][0]["intake_blocked"].startswith("token budget: budget unreadable")
+
+
+def test_attention_is_unchanged_while_intake_is_open():
+    out, plat, _ = _braked_attention()
+    assert out["results"][0]["skipped"] == "epic-managed-by-intake" and plat.dispatched == []
+    assert out["intake_block"] is None and "intake_blocked" not in out["results"][0]
+
+
+def test_attention_still_skips_an_epic_with_a_child_in_flight_while_braked():
+    out, plat, _ = _braked_attention(OVER, in_flight=True)
+    assert out["results"][0]["skipped"] == "epic-managed-by-intake" and plat.dispatched == []
+    assert out["intake_block"].startswith("WIP brake")
+
+
+def test_attention_reads_no_lane_counts_when_intake_is_not_live():
+    out, plat, b = _braked_attention(OVER, intake_live=False)
+    assert b.lane_reads == 0 and "intake_block" not in out and out["results"][0].get("run_id")
+
+
+def test_attention_reads_the_brake_once_per_pass_with_several_epics():
+    pr, ks = epic(2, pid="E", status="In Progress")
+    pr2, ks2 = epic(2, pid="F", status="In Progress")
+
+    class Multi(AttnBoard):
+        def need_attention(self, *, limit, reping):
+            return {"cards": [{"page_id": c["page_id"], "title": c["page_id"], "status": "In Progress"}
+                              for c in (pr, pr2)]}
+
+    b = Multi(pr, ks + ks2)
+    b.cards[pr2["page_id"]] = pr2
+    b.lanes = OVER
+    out = asyncio.run(kd.sweep_attention(b, Platform(), intake_live=True))
+    assert b.lane_reads == 1 and out["dispatched"] == 2
+
+
+def test_attention_dry_run_shows_the_block_and_the_row_note():
+    out, _, _ = _braked_attention(OVER, dry_run=True)
+    r = out["results"][0]
+    assert r.get("would_dispatch") and r["intake_blocked"].startswith("WIP brake")
+    assert out["intake_block"].startswith("WIP brake") and out["intake_live"] is True
+
+
 def test_the_intake_driver_brief_does_not_tell_the_pm_to_dispatch_children():
     assert "dispatch every open Backlog or Ready" in kd._DRIVER_BRIEF  # unchanged until intake is live
     assert "dispatch every open Backlog or Ready" not in kd._DRIVER_BRIEF_INTAKE
