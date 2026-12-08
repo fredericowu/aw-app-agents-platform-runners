@@ -3896,8 +3896,20 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             question = (args.get("question") or "").strip()
             if not question:
                 return _err(400, "question is required")
-            r = await c.post(f"{BASE}/api/telegram/question",
-                             json={"run_id": own_run_id, "question": question})
+            # Authenticated, idempotent raise route. The key is stable for a
+            # retry of the same ask (same run, same text, same 10-minute
+            # window) so a timed-out call that is retried does not message the
+            # human twice; a genuine re-ask later gets a fresh question.
+            idem = hashlib.sha256(
+                f"{own_run_id}\n{question}\n{int(time.time() // 600)}".encode()).hexdigest()[:32]
+            r = await c.post(f"{BASE}/api/human-questions",
+                             json={"run_id": own_run_id, "question": question,
+                                   "idempotency_key": idem})
+            if r.status_code == 405:
+                # AP-MT older than the raise route (rollout window only; 405
+                # means "no such route", unlike 404 which means "not your run").
+                r = await c.post(f"{BASE}/api/telegram/question",
+                                 json={"run_id": own_run_id, "question": question})
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "mark_flow_done":
             own_run_id = _caller_run_id(args)
