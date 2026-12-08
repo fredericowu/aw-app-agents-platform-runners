@@ -40,6 +40,7 @@ synchronous statement hits an ``await``), but an in-place mutation
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import uuid
 import json
 import logging
@@ -225,19 +226,34 @@ _LAST_GOOD_AGENTS: list[dict] = []
 _LAST_GOOD_WORKFLOWS: list[dict] = []
 
 
-_TEMPLATE_VAR_RE = re.compile(r"\{([^{}]*)\}")
+_TEMPLATE_VAR_RE = re.compile(r"\{([a-zA-Z_][a-zA-Z0-9_]*)\}")
+_ADHOC_SLUG = "ad-hoc"
+_MAX_TARGET_SLUG = 80
+
+
+def _sanitize_target_slug(raw: str) -> str:
+    # Same rules as AP-MT backend/app/core/run_targets.py sanitize_target_slug.
+    s = re.sub(r"[^a-z0-9._-]", "-", (raw or "").lower())
+    s = re.sub(r"-{2,}", "-", s)
+    s = s.strip("-.")
+    if len(s) > _MAX_TARGET_SLUG:
+        digest = hashlib.sha1(s.encode()).hexdigest()[:8]
+        s = s[:_MAX_TARGET_SLUG - 9].rstrip("-.") + "-" + digest
+    return s
 
 
 def _static_default_target(workflow: dict | None) -> str | None:
     """The Target a workflow files runs under when the caller names none.
 
     A workflow row carries ``graph.target = {"template": "<str>"}``. The
-    template is a *static default* when every ``{var}`` placeholder in it is
-    ``slug`` (so a constant like ``"knowledge-search"``): AP-MT resolves it
-    with no PR metadata. Returns the rendered slug, else None. Mirrors the
-    rule in AP-MT ``backend/app/core/run_targets.py``; anything unexpected
-    (no graph, non-dict target, non-str/empty template, other variables)
-    means "no static default" so the caller keeps today's behaviour.
+    template is a *static default* when its ``{var}`` placeholders are a
+    subset of ``{slug}`` (so a constant like ``"knowledge-search"``): AP-MT
+    resolves it with no PR metadata. Returns the slug exactly as AP-MT files
+    it (placeholders rendered, then sanitised), else None. Mirrors AP-MT
+    ``backend/app/core/run_targets.py`` ``static_default_slug``, including
+    refusing a slug that sanitises to empty or to the reserved ``ad-hoc``;
+    anything unexpected means "no static default" so the caller keeps today's
+    behaviour.
     """
     if not isinstance(workflow, dict):
         return None
@@ -246,10 +262,16 @@ def _static_default_target(workflow: dict | None) -> str | None:
     template = target.get("template") if isinstance(target, dict) else None
     if not isinstance(template, str) or not template.strip():
         return None
-    if any(v.strip() != "slug" for v in _TEMPLATE_VAR_RE.findall(template)):
+    if not set(_TEMPLATE_VAR_RE.findall(template)) <= {"slug"}:
         return None
-    rendered = _TEMPLATE_VAR_RE.sub(str(workflow.get("slug") or ""), template).strip()
-    return rendered or None
+    wf_slug = workflow.get("slug")
+    if "{slug}" in template and not wf_slug:
+        return None
+    rendered = _sanitize_target_slug(
+        _TEMPLATE_VAR_RE.sub(str(wf_slug or ""), template))
+    if not rendered or rendered == _ADHOC_SLUG:
+        return None
+    return rendered
 
 INSTRUCTIONS = """\
 You are connected to the **Agents Platform** — a local control plane for

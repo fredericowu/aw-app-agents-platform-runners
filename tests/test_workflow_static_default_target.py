@@ -28,6 +28,11 @@ _PLAIN = {"slug": "review", "name": "Review", "kind": "pipeline",
 @pytest.mark.parametrize("wf,expected", [
     (_STATIC, "knowledge-search"),
     ({"slug": "x", "graph": {"target": {"template": "{slug}-runs"}}}, "x-runs"),
+    ({"slug": "x", "graph": {"target": {"template": "ad-hoc"}}}, None),
+    ({"slug": "x", "graph": {"target": {"template": "Ad Hoc"}}}, None),
+    ({"slug": "x", "graph": {"target": {"template": "!!!"}}}, None),
+    ({"slug": "x", "graph": {"target": {"template": "Knowledge Search"}}}, "knowledge-search"),
+    ({"slug": "x", "graph": {"target": {"template": "{repo}"}}}, None),
     ({"slug": "x", "graph": {"target": {"template": "pr-{pr_number}"}}}, None),
     ({"slug": "x", "graph": {"target": {"template": "{slug}-{repo}"}}}, None),
     ({"slug": "x", "graph": {"target": {"template": ""}}}, None),
@@ -39,6 +44,24 @@ _PLAIN = {"slug": "review", "name": "Review", "kind": "pipeline",
 ])
 def test_static_default_target(wf, expected):
     assert mcp_server._static_default_target(wf) == expected
+
+
+def test_reserved_slug_workflow_keeps_required_and_client_400(monkeypatch):
+    wf = {"slug": "adhoc-wf", "name": "A", "kind": "dag", "description": "d",
+          "graph": {"target": {"template": "ad-hoc"}}}
+    monkeypatch.setattr(mcp_server, "_ensure_running", lambda: None)
+    real = httpx.AsyncClient
+
+    def handler(request):
+        return httpx.Response(200, json=[wf] if request.url.path == "/api/workflows" else [])
+
+    monkeypatch.setattr(mcp_server.httpx, "AsyncClient",
+                        lambda *a, **kw: real(*a, **{**kw, "transport": httpx.MockTransport(handler)}))
+    tools = {t.name: t for t in asyncio.run(mcp_server._list_tools())}
+    assert tools["workflow_adhoc_wf"].inputSchema["required"] == ["input", "target_slug"]
+    monkeypatch.setattr(mcp_server, "_LAST_GOOD_WORKFLOWS", [wf])
+    res = asyncio.run(mcp_server._call_tool("workflow_adhoc_wf", {"input": "q"}))
+    assert "target_slug is required" in res[0].text
 
 
 def _patch(monkeypatch, handler):
