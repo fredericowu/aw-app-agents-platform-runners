@@ -1089,7 +1089,9 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                     return {**row, "skipped": "epic-managed-by-intake", "detail": managed}
                 path, payload = dispatch_payload(
                     {**card, "agent_slug": agent_slug, "workflow_slug": ""},
-                    build_driver_input(card, summary, intake_live=intake_live, facts=facts),
+                    # the brief follows whether intake owns THIS epic (managed is falsy here, since
+                    # an owned epic was skipped above), not the workspace-wide intake_live flag
+                    build_driver_input(card, summary, intake_live=bool(managed), facts=facts),
                     default_target_slug=default_target_slug)
                 if dry_run:
                     holds, _mode, err, capped = await dry_holds
