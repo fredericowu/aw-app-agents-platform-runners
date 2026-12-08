@@ -714,3 +714,15 @@ def test_route_refuses_a_live_tick_while_another_process_holds_the_lock(monkeypa
         r = c.post("/kanban/sweep-planned", json={"dry_run": False, "iteration_plan_slug": SLUG}, headers=H)
         assert r.status_code == 409 and "already running" in r.json()["detail"] and ran == []
         assert c.post("/kanban/sweep-planned", json={}, headers=H).status_code == 200  # a dry run is not blocked
+
+
+def test_attention_brake_read_is_bounded_and_fails_closed(monkeypatch):
+    monkeypatch.setattr(kd, "ATTENTION_QUESTIONS_TIMEOUT_S", 0.05)
+    pr, ks = epic(2, pid="E", status="In Progress")
+    b = AttnBoard(pr, ks)
+    import time
+    b.lane_counts = lambda: time.sleep(0.5) or b.lanes
+    out = asyncio.run(kd.sweep_attention(b, Platform(), intake_live=True))
+    r = out["results"][0]
+    assert r.get("run_id") and "brake read failed" in r["intake_blocked"]
+    assert out["intake_block"] == r["intake_blocked"]

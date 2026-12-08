@@ -1031,11 +1031,18 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     sem = asyncio.Semaphore(ATTENTION_CONCURRENCY)
     holds_cell: dict = {}
     # Intake only dispatches an epic's next child while the WIP brake and the 24h budget are open
-    # (and a braked workflow tick never calls sweep_planned). Read once, before the per-card
-    # fan-out, and only when intake is live: otherwise attention reads no lane counts at all.
-    intake_block: str | None = None
-    if intake_live and cards:
-        intake_block = _intake_block_reason(*await _intake_brake(board, now=datetime.now(timezone.utc)))
+    # (and a braked workflow tick never calls sweep_planned). Read once per pass, only when intake
+    # is live (otherwise attention reads no lane counts at all), as a future started with the pass
+    # so the provisional-ledger timer covers it and a slow read can never push the pass past the
+    # route deadline. A read that does not finish in time counts as blocked (fails closed).
+    async def _read_brake() -> str | None:
+        try:
+            return _intake_block_reason(*await asyncio.wait_for(
+                _intake_brake(board, now=datetime.now(timezone.utc)), ATTENTION_QUESTIONS_TIMEOUT_S))
+        except Exception as exc:  # incl. timeout: an unread brake never opens intake
+            return f"WIP brake: brake read failed: {type(exc).__name__}: {str(exc)[:200]}"
+
+    brake = asyncio.ensure_future(_read_brake()) if intake_live and cards else None
 
     async def _read_dry_holds() -> tuple[dict, str | None, str | None, bool]:
         # Dry run only: the READ-ONLY hold list (never card_size, which records a hold).
@@ -1091,6 +1098,7 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
                     return {**row, "skipped": "qa-findings-card"}
                 unknown_owner: list = []
                 braked: list = []
+                intake_block = (await brake) if brake else None
                 managed = (await _epic_managed(board, platform, card, questions, holds_cell, unknown_owner,
                                                intake_block=intake_block, braked=braked)
                            if intake_live else None)
@@ -1150,7 +1158,7 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
         out["size_holds"] = {"mode": holds_mode, **({"error": holds_error} if holds_error else {}),
                              **({"capped": True} if holds_capped else {})}
     if intake_live:
-        out["intake_block"] = intake_block
+        out["intake_block"] = (await brake) if brake else None
     if dry_run:
         out["reping"] = False
         out["intake_live"] = intake_live
