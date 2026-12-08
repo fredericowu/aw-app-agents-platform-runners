@@ -1737,7 +1737,7 @@
         "type": "boolean",
         "default": false,
         "title": "Planned intake live",
-        "description": "Hand In Progress epics over to Planned intake. When ON: the attention sweep skips In Progress epics that Planned intake manages (reason epic-managed-by-intake), and the Project Manager driver brief stops telling the driver to dispatch an epic's children. OFF by default on purpose: nothing changes until the Product Owner decides to enable it. Read on every sweep-attention call, so it takes effect on the next Kanban Motion tick \u2014 no app restart needed."
+        "description": "Hand In Progress epics over to Planned intake. When ON: the attention sweep skips In Progress epics that Planned intake manages (reason epic-managed-by-intake), and the Project Manager driver brief stops telling the driver to dispatch an epic's children. OFF by default on purpose: nothing changes until the Product Owner decides to enable it. Do NOT enable until the driver-brief fix lands (Kanban card 4305bf3b-9510-81d4-a1c8-ee103a499d54): today the brief is derived from this workspace-wide flag, so an epic that intake does not own can be left with no dispatcher for its children. Read on every sweep-attention call, so it takes effect on the next Kanban Motion tick \u2014 no app restart needed."
       },
       "kanban_sweep_default_applied": {
         "type": "boolean",
