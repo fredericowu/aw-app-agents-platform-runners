@@ -3447,7 +3447,18 @@ def _restrict_perms_args(job: dict, spec: dict) -> list[str]:
         return []
     if not (job.get("allowed_tools") or []):
         return []
-    return list(spec.get("restrict_perms_args") or [])
+    args = list(spec.get("restrict_perms_args") or [])
+    # dontAsk alone still lets claude auto-run read-only Bash (echo, ls, cat),
+    # so enforce the Bash prefixes of the allow-list at dispatch with a hook.
+    prefixes = [m.group(1).strip() for t in (job.get("allowed_tools") or [])
+                if (m := re.fullmatch(r"Bash\((.+?)(?::\*|\s\*)?\)", t)) and args]
+    if prefixes:
+        hook = (f"{WORKSPACE_CONTAINER_DIR}/apps/agents-platform-runners/"
+                "agent-images/shared/aw-bash-allowlist-hook.py")
+        cmd = " ".join(["python3", shlex.quote(hook), *map(shlex.quote, prefixes)])
+        args += ["--settings", json.dumps({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}]}})]
+    return args
 
 
 
