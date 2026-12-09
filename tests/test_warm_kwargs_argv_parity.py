@@ -89,3 +89,40 @@ def test_secure_mode_style_job_gets_no_bypass_flag_and_keeps_bash_disallowed(tmp
     assert "--dangerously-skip-permissions" not in argv
     assert "--disallowed-tools" in argv
     assert argv[argv.index("--disallowed-tools") + 1] == "Bash"
+
+
+def _flag_value(argv, flag):
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+def test_restricted_job_gets_dontask_in_warm_mode(tmp_path, monkeypatch):
+    # allow-list + no bypass => default-deny. In `default` mode claude
+    # auto-approves read-only Bash (echo/ls), so --allowed-tools alone leaks.
+    argv = _warm_argv({
+        **BASE_JOB,
+        "dangerous_skip_permissions": False,
+        "allowed_tools": ["Read", "Bash(gh:*)"],
+    }, tmp_path, monkeypatch)
+    assert _flag_value(argv, "--permission-mode") == "dontAsk"
+
+
+def test_dontask_not_added_when_bypassing_or_without_allowlist(tmp_path, monkeypatch):
+    bypass = _warm_argv({**BASE_JOB, "allowed_tools": ["Read"]}, tmp_path, monkeypatch)
+    assert "--permission-mode" not in bypass
+    no_list = _warm_argv({**BASE_JOB, "dangerous_skip_permissions": False}, tmp_path, monkeypatch)
+    assert "--permission-mode" not in no_list
+
+
+def test_restricted_job_gets_dontask_in_cold_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(execute_mod, "WORKSPACE_CONTAINER_DIR", str(tmp_path / "ws"))
+    monkeypatch.setattr(execute_mod, "WORKSPACE_HOST_DIR", "/host/aw-workspace")
+    job = {**BASE_JOB, "dangerous_skip_permissions": False, "allowed_tools": ["Read"]}
+    _, argv, _, _ = execute_mod._build_container_kwargs(job, stage_prompt=False)
+    assert _flag_value(argv, "--permission-mode") == "dontAsk"
+    _, argv, _, _ = execute_mod._build_container_kwargs({**job, "dangerous_skip_permissions": True}, stage_prompt=False)
+    assert "--permission-mode" not in argv
+
+
+def test_restrict_helper_scoped_to_claude():
+    job = {**BASE_JOB, "dangerous_skip_permissions": False, "allowed_tools": ["Read"]}
+    assert execute_mod._restrict_perms_args(job, execute_mod.CLI_SPECS["codex"]) == []
