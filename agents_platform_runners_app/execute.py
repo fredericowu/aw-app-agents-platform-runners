@@ -666,6 +666,12 @@ CLI_SPECS: dict[str, dict] = {
         "stdin_prompt_arg": None,  # bare -p reads the prompt from stdin
         "default_extra": ["--output-format", "stream-json", "--verbose"],
         "skip_perms_flag": "--dangerously-skip-permissions",
+        # Default-deny when the agent is NOT bypassing permissions and names an
+        # explicit allow-list. In the default mode claude auto-approves its own
+        # read-only Bash commands (echo, ls, cat ...) regardless of
+        # --allowed-tools, so an allow-list alone is not a boundary.
+        # `dontAsk` denies everything not explicitly allowed.
+        "restrict_perms_args": ["--permission-mode", "dontAsk"],
         "model_flag": "--model", "add_dir_flag": "--add-dir",
         "mcp_config_flag": "--mcp-config",
         "strict_mcp_flag": "--strict-mcp-config",
@@ -2933,6 +2939,7 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
     # override for every runner-provider agent.
     if job.get("dangerous_skip_permissions", True) and spec.get("skip_perms_flag"):
         argv.append(spec["skip_perms_flag"])
+    argv += _restrict_perms_args(job, spec)
 
     argv += spec["default_extra"]
     argv += list(job.get("extra_args") or [])
@@ -3418,6 +3425,7 @@ def _build_warm_kwargs_claude(job: dict, epoch_hash: str, redis_url: str, client
     # _build_container_kwargs's comment on this same check).
     if job.get("dangerous_skip_permissions", True) and spec.get("skip_perms_flag"):
         claude_argv.append(spec["skip_perms_flag"])
+    claude_argv += _restrict_perms_args(job, spec)
 
     claude_argv += list(job.get("extra_args") or [])
     kwargs["command"] = claude_argv
@@ -3430,6 +3438,17 @@ def _build_warm_kwargs_claude(job: dict, epoch_hash: str, redis_url: str, client
         warm_pool.CLI_LABEL: "claude",
     }
     return image, kwargs
+
+
+def _restrict_perms_args(job: dict, spec: dict) -> list[str]:
+    """Default-deny args: only when permissions are NOT bypassed and the job
+    carries an explicit allow-list (an empty list keeps today's behaviour)."""
+    if job.get("dangerous_skip_permissions", True):
+        return []
+    if not (job.get("allowed_tools") or []):
+        return []
+    return list(spec.get("restrict_perms_args") or [])
+
 
 
 def _build_warm_kwargs_codex(job: dict, epoch_hash: str, redis_url: str, client=None) -> tuple[str, dict]:
