@@ -97,3 +97,14 @@ def test_warm_launch_key_changes_with_the_allowlist(monkeypatch):
     read = _warm_epoch({"builtin_tools": ["Read"]}, monkeypatch)
     assert len({none, empty, read}) == 3
     assert _warm_epoch({"builtin_tools": None}, monkeypatch) == none
+
+
+def test_warm_launch_key_changes_with_permission_policy(monkeypatch):
+    # A container launched with bypass must not be reused for a default-deny
+    # job (and vice versa), nor across different allow-lists.
+    bypass = _warm_epoch({"allowed_tools": ["Read"]}, monkeypatch)
+    deny_read = _warm_epoch({"allowed_tools": ["Read"], "dangerous_skip_permissions": False}, monkeypatch)
+    deny_gh = _warm_epoch({"allowed_tools": ["Read", "Bash(gh:*)"], "dangerous_skip_permissions": False}, monkeypatch)
+    assert len({bypass, deny_read, deny_gh}) == 3
+    # unrestricted jobs keep their pre-existing key
+    assert _warm_epoch({}, monkeypatch) == _warm_epoch({"allowed_tools": []}, monkeypatch)

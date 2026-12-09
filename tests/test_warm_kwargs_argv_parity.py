@@ -113,9 +113,16 @@ def test_dontask_not_added_when_bypassing_or_without_allowlist(tmp_path, monkeyp
     assert "--permission-mode" not in no_list
 
 
-def test_restricted_job_gets_dontask_in_cold_mode():
-    spec = execute_mod.CLI_SPECS["claude"]
+def test_restricted_job_gets_dontask_in_cold_mode(tmp_path, monkeypatch):
+    monkeypatch.setattr(execute_mod, "WORKSPACE_CONTAINER_DIR", str(tmp_path / "ws"))
+    monkeypatch.setattr(execute_mod, "WORKSPACE_HOST_DIR", "/host/aw-workspace")
     job = {**BASE_JOB, "dangerous_skip_permissions": False, "allowed_tools": ["Read"]}
-    assert execute_mod._restrict_perms_args(job, spec) == ["--permission-mode", "dontAsk"]
-    assert execute_mod._restrict_perms_args({**job, "dangerous_skip_permissions": True}, spec) == []
+    _, argv, _, _ = execute_mod._build_container_kwargs(job, stage_prompt=False)
+    assert _flag_value(argv, "--permission-mode") == "dontAsk"
+    _, argv, _, _ = execute_mod._build_container_kwargs({**job, "dangerous_skip_permissions": True}, stage_prompt=False)
+    assert "--permission-mode" not in argv
+
+
+def test_restrict_helper_scoped_to_claude():
+    job = {**BASE_JOB, "dangerous_skip_permissions": False, "allowed_tools": ["Read"]}
     assert execute_mod._restrict_perms_args(job, execute_mod.CLI_SPECS["codex"]) == []

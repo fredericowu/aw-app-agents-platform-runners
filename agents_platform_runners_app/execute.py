@@ -3569,6 +3569,14 @@ def _dispatch_warm_turn(client, job: dict, redis_url: str, r=None) -> None:
         # None, [] and a list each map to a distinct key.
         if job.get("builtin_tools") is not None:
             key_parts.append({"builtin_tools": list(job["builtin_tools"])})
+        # Permission policy is fixed at container start too: a container
+        # launched with bypass must never be reused for a default-deny job.
+        # Appended only for restricted jobs, so bypass jobs keep their key.
+        restrict = _restrict_perms_args(job, CLI_SPECS["claude"])
+        if restrict:
+            key_parts.append({"restrict": restrict,
+                              "allowed": list(job.get("allowed_tools") or []),
+                              "disallowed": list(job.get("disallowed_tools") or [])})
         launch_key = json.dumps(key_parts).encode()
         epoch = f"{epoch}:{hashlib.sha256(launch_key).hexdigest()}"
 
