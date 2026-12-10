@@ -49,6 +49,7 @@ import re
 import sys
 import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -855,6 +856,31 @@ async def _list_tools() -> list[Tool]:
                           "properties": {"question": {"type": "string",
                                                       "description": "The question/decision needed, in plain language. Be specific — this is shown verbatim to the human."}},
                           "required": ["question"]}),
+        Tool(name="resolve_human_question",
+             description=("Give your verdict on an OPEN human question (one you raised with "
+                          "ask_human, or one listed in an \"[Open human questions]\" notice at "
+                          "the end of your prompt) so it does not wait on a human forever.\n\n"
+                          "`outcome`:\n"
+                          "- `still_needed`: you cannot proceed without the human. The question "
+                          "stays open; you will not be asked again for 24h.\n"
+                          "- `answered_elsewhere`: the answer already came from somewhere else "
+                          "(put where in `note`: a card comment, a PR thread, a file). Required "
+                          "note. The ONLY outcome another agent working the same card may use "
+                          "for your question.\n"
+                          "- `another_agent`: another agent can answer it; put that agent in "
+                          "`note` and dispatch it yourself. Required note.\n"
+                          "- `dropped`: no longer relevant.\n\n"
+                          "Closing is final and the question is marked closed, never answered. "
+                          "If you say nothing on two consecutive turns that showed the notice, "
+                          "your question is closed as 'asker moved on'."),
+             inputSchema={"type": "object",
+                          "properties": {"question_id": {"type": "string",
+                                                         "description": "The id from the notice or from ask_human's result."},
+                                         "outcome": {"type": "string",
+                                                     "enum": ["still_needed", "answered_elsewhere", "another_agent", "dropped"]},
+                                         "note": {"type": "string",
+                                                  "description": "Where the answer came from / which agent / why. Required for answered_elsewhere and another_agent."}},
+                          "required": ["question_id", "outcome"]}),
         Tool(name="mark_flow_done",
              description=("Agentic-flow action: declare the task you were dispatched to do "
                           "FINISHED — the third terminal action, alongside calling another "
@@ -3927,6 +3953,20 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
                 # means "no such route", unlike 404 which means "not your run").
                 r = await c.post(f"{BASE}/api/telegram/question",
                                  json={"run_id": own_run_id, "question": question})
+            return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+        if name == "resolve_human_question":
+            own_run_id = _caller_run_id(args)
+            if not own_run_id:
+                return _err(400, "Could not identify this run — this tool only works inside a docker CLI agent run.")
+            qid = (args.get("question_id") or "").strip()
+            if not qid:
+                return _err(400, "question_id is required")
+            if args.get("outcome") not in ("still_needed", "answered_elsewhere", "another_agent", "dropped"):
+                return _err(400, "outcome is required and must be one of: still_needed, "
+                                 "answered_elsewhere, another_agent, dropped")
+            r = await c.post(f"{BASE}/api/human-questions/{quote(qid, safe='')}/verdict",
+                             json={"run_id": own_run_id, "outcome": args["outcome"],
+                                   "note": (args.get("note") or "").strip()})
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "mark_flow_done":
             own_run_id = _caller_run_id(args)

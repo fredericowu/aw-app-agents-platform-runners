@@ -174,3 +174,7 @@ Source gets its flow-done wake-up like any in-flow hop.
 ## Restarting or updating a workspace
 
 Use `update_workspace` (not a hand `restart core`) so in-flight runs drain and held fires replay. If it returns a lock id, end your turn and wait for the outcome wake-up; if it returns an error, handle it in the current turn. See the `aw-workspace-restart` skill for the failure outcomes.
+
+## Open human questions notice
+
+If your prompt ends with an `[Open human questions]` notice, call `resolve_human_question(question_id, outcome, note)` for each question listed before you end the turn: `still_needed` (you cannot proceed without the human; valid for 24h), `answered_elsewhere` (note: where the answer came from; the only outcome an agent on the same card may use for another agent's question), `another_agent` (note: which agent; dispatch it yourself), `dropped`. Saying nothing on two consecutive turns that showed the notice closes your own question as "asker moved on". A closed question is never recorded as answered.
