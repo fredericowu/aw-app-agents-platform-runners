@@ -9,15 +9,40 @@ else (other command, chaining, pipes, redirects, substitution, newlines) is
 blocked with exit 2 (stderr is shown to the model).
 """
 import json
-import re
 import sys
 
-_META = re.compile(r"[;&|<>`\n\r]|\$\(|\$\{")
+_UNQUOTED_OPS = set(";&|<>`\n\r")
+
+
+def _single_command(cmd: str) -> bool:
+    """True if ``cmd`` has no active shell operator. Operators inside quotes
+    are literal text (``--title 'R&D'``); ``$(``, ``${`` and backticks stay
+    active inside double quotes; an unterminated quote is rejected."""
+    quote = None
+    i = 0
+    while i < len(cmd):
+        c = cmd[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif c == "\\":
+            i += 1
+        elif c in "`" or cmd.startswith(("$(", "${"), i):
+            return False
+        elif quote == '"':
+            if c == '"':
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c in _UNQUOTED_OPS:
+            return False
+        i += 1
+    return quote is None
 
 
 def allowed(command: str, prefixes: list[str]) -> bool:
     cmd = command.strip()
-    if not cmd or _META.search(cmd):
+    if not cmd or not _single_command(cmd):
         return False
     return any(cmd == p or cmd.startswith(p + " ") for p in prefixes)
 

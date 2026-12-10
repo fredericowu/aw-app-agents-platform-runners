@@ -2939,7 +2939,10 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
     # override for every runner-provider agent.
     if job.get("dangerous_skip_permissions", True) and spec.get("skip_perms_flag"):
         argv.append(spec["skip_perms_flag"])
-    argv += _restrict_perms_args(job, spec)
+    _restrict = _restrict_perms_args(job, spec)
+    argv += _restrict
+    if BASH_HOOK_CONTAINER_PATH in " ".join(_restrict) and WORKSPACE_HOST_DIR:
+        volumes[_host_path_for(BASH_HOOK_PATH)] = {"bind": BASH_HOOK_CONTAINER_PATH, "mode": "ro"}
 
     argv += spec["default_extra"]
     argv += list(job.get("extra_args") or [])
@@ -3299,6 +3302,10 @@ WARM_RELAY_PATH = _SHARED_DIR / "aw-warm-relay.py"
 WARM_WRAPPER_CODEX_PATH = _SHARED_DIR / "aw-warm-wrapper-codex"
 WARM_RELAY_CODEX_PATH = _SHARED_DIR / "aw-warm-relay-codex.py"
 ATTACH_HELPER_PATH = _SHARED_DIR / "aw_attach.py"
+# Runner-owned mount for the Bash allow-list hook: independent of
+# permissions.workspace_access, so a restricted job always has the script.
+BASH_HOOK_PATH = _SHARED_DIR / "aw-bash-allowlist-hook.py"
+BASH_HOOK_CONTAINER_PATH = "/usr/local/bin/aw-bash-allowlist-hook.py"
 CODEX_USAGE_HELPER_PATH = Path(__file__).resolve().parent / "codex_usage.py"
 MODEL_PROVENANCE_PATH = Path(__file__).resolve().parent / "model_provenance.py"
 # Run-id/session-id/card provenance hook (card 40f5bf3b-9510-811d-916c-
@@ -3453,9 +3460,7 @@ def _restrict_perms_args(job: dict, spec: dict) -> list[str]:
     prefixes = [m.group(1).strip() for t in (job.get("allowed_tools") or [])
                 if (m := re.fullmatch(r"Bash\((.+?)(?::\*|\s\*)?\)", t)) and args]
     if prefixes:
-        hook = (f"{WORKSPACE_CONTAINER_DIR}/apps/agents-platform-runners/"
-                "agent-images/shared/aw-bash-allowlist-hook.py")
-        cmd = " ".join(["python3", shlex.quote(hook), *map(shlex.quote, prefixes)])
+        cmd = " ".join(["python3", shlex.quote(BASH_HOOK_CONTAINER_PATH), *map(shlex.quote, prefixes)])
         args += ["--settings", json.dumps({"hooks": {"PreToolUse": [
             {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}]}})]
     return args
