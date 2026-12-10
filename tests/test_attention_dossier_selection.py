@@ -80,7 +80,8 @@ def _go(platform, board=None, **kw):
     return asyncio.run(kd.sweep_attention(board or Board(), platform, selection="dossier", **kw))
 
 
-def test_default_selection_is_the_gate_and_unknown_is_refused():
+def test_default_selection_is_the_gate_and_unknown_is_refused(monkeypatch):
+    monkeypatch.delenv(kd.NOTION_REPING_ENV, raising=False)
     class B:
         asked = None
 

@@ -1135,7 +1135,7 @@ async def _list_tools() -> list[Tool]:
                               "selection": {"type": "string", "enum": ["gate", "dossier"], "default": "gate",
                                            "description": "attention_dry_run only: where candidates come from. gate = today's cadence; dossier = AP-MT stale-card facts (opt-in, read-only). Echoed in the report."},
                               "reping": {"type": "boolean", "default": False,
-                                        "description": "Re-ping a Need Human card whose last human ping is >=12h old. Defaults true here (unlike the old list_kanban_cards_need_attention, which defaults false) — work_loop IS the keep-things-in-motion entry point."},
+                                        "description": "Ask aw-app-notion to re-ping a Need Human card whose last human ping is >=12h old. Defaults false: AP-MT owns the one reminder (HITL C7). When the AW_RUNNERS_NOTION_REPING=1 rollback flag is set, an omitted value defaults true and an explicit true is honoured; an explicit false always wins."},
                               "dry_run": {"type": "boolean", "default": False,
                                          "description": "Report only — no moves, comments, stamps, reping writes, QA dispatch, or Manager dispatch, across every loop."},
                               "dispatch_manager": {"type": "boolean", "default": False,
@@ -4064,7 +4064,7 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             loops = [str(loop).strip() for loop in loops if str(loop).strip()]
             page_id = (args.get("page_id") or "").strip() or None
             dry_run = bool(args.get("dry_run"))
-            reping = bool(args.get("reping", False))
+            reping = bool(args.get("reping", kanban_dispatch.notion_reping_enabled()))
             limit = max(work_loop_mod.MIN_ATTENTION_LIMIT,
                        min(int(args.get("limit") or work_loop_mod.DEFAULT_ATTENTION_LIMIT),
                            work_loop_mod.MAX_ATTENTION_LIMIT))
