@@ -60,6 +60,15 @@ DEFAULT_CODER_SETTING = "default_agent_coder"
 PLANNED_INTAKE_LIVE_SETTING = "planned_intake_live"
 SIZE_HOLDS_LIST_CAP = 500  # AP-MT GET /api/card-size-holds default page (newest active holds)
 NOTION_PREFIX = "/api/apps/notion"
+
+NOTION_REPING_ENV = "AW_RUNNERS_NOTION_REPING"
+
+
+def notion_reping_enabled() -> bool:
+    """HITL C7 PR 4: the reminder is owned by AP-MT now, so the attention gate is read with
+    ``reping=false``. Setting ``AW_RUNNERS_NOTION_REPING=1`` restores the old Notion-side ping
+    request (the undo, without a release)."""
+    return os.environ.get(NOTION_REPING_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 API_URL_VAR = "AW_WORKSPACE_API_URL"
 API_KEY_VAR = "AW_WORKSPACE_API_KEY"
 CONTAINER_DIR = os.environ.get("AW_WORKSPACE_CONTAINER_DIR", "/opt/aw-workspace")
@@ -291,7 +300,7 @@ class BoardClient:
             raise BoardUnavailable(result.get("error") or "board refused the QA findings")
         return result
 
-    def need_attention(self, *, limit: int = 10, reping: bool = True) -> dict:
+    def need_attention(self, *, limit: int = 10, reping: bool = False) -> dict:
         """``GET /kanban/cards-need-attention`` — the live F′ REST route
         (sync headless wrapper over aw-app-notion's own
         ``list_cards_need_attention``, Kanban feature:kanban-sweep-workflow-
@@ -1011,8 +1020,10 @@ async def sweep_attention(board: BoardClient, platform: PlatformClient, *,
     else:
         annotator = await _open_annotator(platform, plan_slug) if plan_slug and not dry_run else None
         # A dry run must not send the human reminder or stamp LastHumanPingAt/HumanPingCount, and
-        # the gate does both when reping is true. Live calls keep reping on (the cadence).
-        attention = await asyncio.to_thread(board.need_attention, limit=limit, reping=not dry_run)
+        # the gate does both when reping is true. Live calls no longer ask for it either (HITL C7: AP-MT
+        # owns the one reminder) unless the AW_RUNNERS_NOTION_REPING undo is set.
+        attention = await asyncio.to_thread(
+            board.need_attention, limit=limit, reping=notion_reping_enabled() and not dry_run)
         cards = attention.get("cards") if isinstance(attention, dict) else None
         cards = cards if isinstance(cards, list) else []
     results: list[dict] = []
