@@ -1047,10 +1047,22 @@ def test_attention_sweep_dry_run_dispatches_nothing():
     assert plat.dispatched == [] and out["results"][0]["would_dispatch"] == "/api/agents/project-manager/run"
 
 
-def test_attention_sweep_live_still_reads_the_gate_with_reping_on():
+def test_attention_sweep_live_reads_the_gate_with_reping_off(monkeypatch):
+    # HITL C7 PR 4: AP-MT owns the one reminder, so the live sweep no longer asks Notion to ping.
+    monkeypatch.delenv(kd.NOTION_REPING_ENV, raising=False)
+    board = _AttnBoard([{"page_id": "a"}])
+    asyncio.run(kd.sweep_attention(board, _AttnPlatform()))
+    assert board.asked[1] is False
+
+
+def test_attention_sweep_notion_reping_env_is_the_undo(monkeypatch):
+    monkeypatch.setenv(kd.NOTION_REPING_ENV, "1")
     board = _AttnBoard([{"page_id": "a"}])
     asyncio.run(kd.sweep_attention(board, _AttnPlatform()))
     assert board.asked[1] is True
+    board = _AttnBoard([{"page_id": "a"}])
+    asyncio.run(kd.sweep_attention(board, _AttnPlatform(), dry_run=True))
+    assert board.asked[1] is False  # a dry run still never pings
 
 
 class _HoldsPlatform(_AttnPlatform):

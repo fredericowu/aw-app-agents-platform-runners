@@ -93,7 +93,7 @@ class WorkLoopContext:
     page_id: str | None = None
     limit: int = DEFAULT_ATTENTION_LIMIT
     max_cards: int = deploy_reconcile.DEFAULT_MAX_CARDS
-    reping: bool = True
+    reping: bool = False
     platform: "kanban_dispatch.PlatformClient | None" = None
     # Echoed by the attention_dry_run door; the MCP process has no workspace settings, so the
     # caller states what the live route would use (setting planned_intake_live).
@@ -278,7 +278,8 @@ async def _attention_loop(ctx: WorkLoopContext) -> "tuple[dict, list[dict], list
     if ctx.page_id:
         raw = await asyncio.to_thread(_single_card_attention_source, ctx.board, ctx.page_id)
     else:
-        raw = await asyncio.to_thread(ctx.board.need_attention, limit=ctx.limit, reping=ctx.reping)
+        raw = await asyncio.to_thread(ctx.board.need_attention, limit=ctx.limit,
+                                    reping=ctx.reping and kanban_dispatch.notion_reping_enabled())
 
     candidates: list[dict] = []
     work_orders: list[dict] = []

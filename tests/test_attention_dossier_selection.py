@@ -88,7 +88,7 @@ def test_default_selection_is_the_gate_and_unknown_is_refused():
             B.asked = (limit, reping)
             return {"cards": []}
     out = asyncio.run(kd.sweep_attention(B(), Platform()))
-    assert B.asked == (kd.ATTENTION_DEFAULT_LIMIT, True) and "selection" not in out
+    assert B.asked == (kd.ATTENTION_DEFAULT_LIMIT, False) and "selection" not in out
     with pytest.raises(ValueError):
         asyncio.run(kd.sweep_attention(B(), Platform(), selection="nope"))
 

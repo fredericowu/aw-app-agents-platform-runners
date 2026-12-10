@@ -237,6 +237,27 @@ def test_dry_run_forces_reping_off_even_if_the_caller_asked_for_it():
     assert board.need_attention_calls == [{"limit": wl.DEFAULT_ATTENTION_LIMIT, "reping": False}]
 
 
+def test_attention_loop_does_not_request_notion_reping_by_default(monkeypatch):
+    # HITL C7 PR 4: even a caller that still passes reping=True gets no Notion-side ping.
+    monkeypatch.delenv("AW_RUNNERS_NOTION_REPING", raising=False)
+    card = _attention_card(last_swept_at=None)
+    result = {"has_work": True, "cards": [card],
+              "counts": {"count": 1, "scanned": 1, "truncated": False}}
+    assert wl.WorkLoopContext.__dataclass_fields__["reping"].default is False
+    board = FakeBoard(attention_result=result)
+    _run(_ctx(board, reping=True), ["attention"])
+    assert board.need_attention_calls == [{"limit": wl.DEFAULT_ATTENTION_LIMIT, "reping": False}]
+
+
+def test_notion_reping_env_restores_the_request(monkeypatch):
+    monkeypatch.setenv("AW_RUNNERS_NOTION_REPING", "1")
+    card = _attention_card(last_swept_at=None)
+    board = FakeBoard(attention_result={"has_work": True, "cards": [card],
+                                        "counts": {"count": 1, "scanned": 1, "truncated": False}})
+    _run(_ctx(board, reping=True), ["attention"])
+    assert board.need_attention_calls == [{"limit": wl.DEFAULT_ATTENTION_LIMIT, "reping": True}]
+
+
 def test_dry_run_makes_no_board_writes_in_the_deploy_loop():
     board = FakeBoard(deploy_cards={
         "p1": {"Name": "X", "Status": "Ready to Deploy", "TargetSlug": "t1", "QAStatus": "",
