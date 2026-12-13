@@ -3987,15 +3987,21 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             own_run_id = _caller_run_id(args)
             if not own_run_id:
                 return _err(400, "Could not identify this run — this tool only works inside a docker CLI agent run.")
-            qid = (args.get("question_id") or "").strip()
+            raw_qid = args.get("question_id")
+            qid = raw_qid.strip() if isinstance(raw_qid, str) else ""
             if not qid:
                 return _err(400, "question_id is required")
             ans = args.get("answer")
             if not isinstance(ans, str) or not ans.strip():
                 return _err(400, "answer is required")
             # Identity is the run id only; never log or echo the answer text.
-            r = await c.post(f"{BASE}/api/human-questions/{quote(qid, safe='')}/agent-answer",
-                             json={"run_id": own_run_id, "answer": ans})
+            try:
+                r = await c.post(f"{BASE}/api/human-questions/{quote(qid, safe='')}/agent-answer",
+                                 json={"run_id": own_run_id, "answer": ans})
+            except httpx.HTTPError as exc:
+                return _err(504, "transport error before a response arrived; delivery of the "
+                                 "answer is UNCONFIRMED, check the question's status before "
+                                 f"retrying ({type(exc).__name__})")
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "mark_flow_done":
             own_run_id = _caller_run_id(args)

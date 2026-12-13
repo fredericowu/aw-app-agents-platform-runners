@@ -64,3 +64,24 @@ def test_answer_text_is_never_logged(monkeypatch, caplog):
     _call(monkeypatch, {"question_id": "q", "answer": "SECRET-ANSWER-TEXT"},
           handler=lambda r: httpx.Response(500, text="boom"))
     assert "SECRET-ANSWER-TEXT" not in caplog.text
+
+
+def test_transport_failure_is_a_structured_error_through_handle_request(monkeypatch):
+    def boom(req):
+        raise httpx.ReadTimeout("timed out", request=req)
+
+    monkeypatch.setattr(mcp_server, "_agents_base_transport", lambda: httpx.MockTransport(boom))
+    monkeypatch.setattr(mcp_server, "_caller_run_id", lambda a: "run-1")
+    resp = asyncio.run(mcp_server.handle_request({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "answer_human_question",
+                   "arguments": {"question_id": "q", "answer": "SECRET"}}}))
+    res = resp["result"]
+    assert res.get("isError") is True
+    text = res["content"][0]["text"]
+    assert "UNCONFIRMED" in text and "SECRET" not in text
+
+
+def test_non_string_question_id_is_a_validation_error(monkeypatch):
+    seen, out = _call(monkeypatch, {"question_id": 42, "answer": "x"})
+    assert not seen and "question_id" in out[0].text
