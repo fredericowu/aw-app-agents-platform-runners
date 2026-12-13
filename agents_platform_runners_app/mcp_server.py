@@ -896,6 +896,22 @@ async def _list_tools() -> list[Tool]:
                                          "answer": {"type": "string",
                                                     "description": "The answer text (1 to 8000 characters)."}},
                           "required": ["question_id", "answer"]}),
+        Tool(name="dismiss_human_question",
+             description=("Close ONE pending human question (raised with ask_human) as "
+                          "dismissed, when it is obsolete and no answer is needed: the premise "
+                          "no longer holds or the work was done elsewhere. Nothing is answered "
+                          "and no session is resumed; a question bound to a Kanban card gets "
+                          "a comment with your reason and the card leaves Need Human. You "
+                          "cannot dismiss a question from your own run or session (use "
+                          "resolve_human_question for that). `question_id` is the full id "
+                          "you were given. `reason` is plain text, 1 to 500 characters. Any "
+                          "refusal returns the same generic 'not found'."),
+             inputSchema={"type": "object",
+                          "properties": {"question_id": {"type": "string",
+                                                         "description": "Full id of the pending question."},
+                                         "reason": {"type": "string",
+                                                    "description": "Why no answer is needed (1 to 500 characters)."}},
+                          "required": ["question_id", "reason"]}),
         Tool(name="mark_flow_done",
              description=("Agentic-flow action: declare the task you were dispatched to do "
                           "FINISHED — the third terminal action, alongside calling another "
@@ -4001,6 +4017,26 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             except httpx.HTTPError as exc:
                 return _err(504, "transport error before a response arrived; delivery of the "
                                  "answer is UNCONFIRMED, check the question's status before "
+                                 f"retrying ({type(exc).__name__})")
+            return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+        if name == "dismiss_human_question":
+            own_run_id = _caller_run_id(args)
+            if not own_run_id:
+                return _err(400, "Could not identify this run — this tool only works inside a docker CLI agent run.")
+            raw_qid = args.get("question_id")
+            qid = raw_qid.strip() if isinstance(raw_qid, str) else ""
+            if not qid:
+                return _err(400, "question_id is required")
+            reason = args.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                return _err(400, "reason is required")
+            # Identity is the run id only; never log or echo the reason text.
+            try:
+                r = await c.post(f"{BASE}/api/human-questions/{quote(qid, safe='')}/agent-dismiss",
+                                 json={"run_id": own_run_id, "reason": reason})
+            except httpx.HTTPError as exc:
+                return _err(504, "transport error before a response arrived; the dismissal is "
+                                 "UNCONFIRMED, check the question's status before "
                                  f"retrying ({type(exc).__name__})")
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "mark_flow_done":
