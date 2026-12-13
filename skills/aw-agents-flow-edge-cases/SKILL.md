@@ -178,3 +178,5 @@ Use `update_workspace` (not a hand `restart core`) so in-flight runs drain and h
 ## Open human questions notice
 
 If your prompt ends with an `[Open human questions]` notice, call `resolve_human_question(question_id, outcome, note)` for each question listed before you end the turn: `still_needed` (you cannot proceed without the human; valid for 24h), `answered_elsewhere` (note: where the answer came from; the only outcome an agent on the same card may use for another agent's question), `another_agent` (note: which agent; dispatch it yourself), `dropped`. Saying nothing on two consecutive turns that showed the notice closes your own question as "asker moved on". A closed question is never recorded as answered.
+
+To close another session's obsolete pending question (one you were given the id of), call `dismiss_human_question(question_id, reason)`; the asker itself uses `resolve_human_question` instead. A dismissed question is never recorded as answered.
