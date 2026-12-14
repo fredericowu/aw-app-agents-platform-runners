@@ -1289,14 +1289,17 @@ async def _dossier_candidates(platform, *, limit: int,
 def _person_activity(card: dict, facts: dict | None) -> bool:
     """True when the card's newest activity is a person's comment or answered ask_human. The
     ``ask_human`` basis also covers a question we asked that is still pending; that is not a
-    person's answer, so it only counts when nothing is pending and an answer exists."""
+    person's answer, so it only counts when nothing is pending and the newest answer is not older than the newest
+    question (a later cancelled/dismissed question does not inherit an older answer)."""
     basis = card.get("idle_basis")
     if basis == "human_comment":
         return True
     if basis != "ask_human":
         return False
     ask = (facts or {}).get("ask_human") or {}
-    return not ask.get("pending") and bool(ask.get("latest_answered_at"))
+    answered = _parse_ts(ask.get("latest_answered_at"))
+    asked = _parse_ts(ask.get("latest_asked_at"))
+    return not ask.get("pending") and answered is not None and (asked is None or answered >= asked)
 
 
 def _below_threshold(card: dict, min_idle: float, facts: dict | None = None) -> bool:

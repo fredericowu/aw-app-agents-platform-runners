@@ -298,3 +298,12 @@ def test_pending_question_past_24h_stays_parked_on_human_never_dispatched():
     out = _go(plat)
     row = out["results"][0]
     assert row["skipped"] == "parked-on-human" and plat.dispatched == []
+
+
+def test_older_answer_with_newer_dismissed_question_is_not_a_person_activity():
+    # Review finding: answered 96h ago, newer question asked 2h ago then dismissed (pending=0).
+    ask = {"pending": 0, "answered": 1, "latest_answered_at": _iso(96.0), "latest_asked_at": _iso(2.0)}
+    for idle, eligible in ((2.0, False), (24.0, True)):
+        plat = Platform({"need_human": [[_entry("m", "Need Human", basis="ask_human", idle=idle, ask=ask)]]})
+        ids = {r["page_id"] for r in _go(plat, dry_run=True)["results"]}
+        assert (ids == {"m"}) is eligible
