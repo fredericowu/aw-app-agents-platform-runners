@@ -37,6 +37,7 @@ from . import platform_base as platform_base_mod
 from . import qa_evidence as qa_evidence_mod
 from . import runner_registration as runner_registration_mod
 from . import shared_redis
+from . import card_moved_relay as card_moved_relay_mod
 from . import telegram_report as telegram_report_mod
 from . import warm_pool
 
@@ -755,6 +756,26 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
                 telegram_report_mod.send, cfg, data.get("title") or "", data.get("text") or "")
         except telegram_report_mod.TelegramReportSyncError as exc:
             raise _telegram_report_failure(exc) from exc
+
+    @app.post("/hitl/card-moved")
+    async def hitl_card_moved(data: dict = Body(...)) -> dict:
+        """Fail-soft relay of a card move to AP-MT's HITL engine (card
+        4365bf3b PR 3/5). Only the card id and optional run id are forwarded
+        (a status in the body is ignored, AP-MT re-reads it); any failure is
+        logged and answered 200 ``ok: false`` so a card move is never blocked."""
+        import asyncio
+        import logging
+
+        page_id = str(data.get("page_id") or data.get("card_id") or "").strip()
+        run_id = str(data.get("run_id") or "").strip()
+        if not page_id:
+            return {"ok": False, "error": "page_id is required"}
+        try:
+            out = await asyncio.to_thread(card_moved_relay_mod.relay, cfg, page_id, run_id)
+        except card_moved_relay_mod.CardMovedRelayError as exc:
+            logging.getLogger(__name__).warning("hitl card-moved relay failed: %s", exc)
+            return {"ok": False, "error": str(exc)[:300]}
+        return {"ok": True, "result": out}
 
     @app.post("/notion-subscription")
     async def notion_subscription_register(data: dict = Body(...)) -> dict:
