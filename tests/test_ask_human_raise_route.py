@@ -97,12 +97,15 @@ def test_a_reask_after_the_window_gets_a_fresh_key(monkeypatch):
     assert json.loads(a[0].content)["idempotency_key"] != json.loads(b[0].content)["idempotency_key"]
 
 
-def test_tool_text_states_card_move_for_both_setting_states():
+def test_tool_text_states_card_move_for_both_setting_states(monkeypatch):
+    monkeypatch.setattr(mcp_server, "_ensure_running", lambda: True)
+    monkeypatch.setattr(mcp_server, "_agents_base_transport",
+                        lambda: httpx.MockTransport(lambda req: httpx.Response(200, json=[])))
     tools = asyncio.run(mcp_server._list_tools())
     desc = next(t.description for t in tools if t.name == "ask_human")
     assert "hq_ask_moves_card" in desc
     assert "OFF by default" in desc
     assert "move_kanban_task(status='need_human'" in desc
-    assert "ALSO call" in desc  # still told to move the card themselves
-    assert "does not move Kanban cards" not in desc.replace(
-        "Without that setting this tool does not move Kanban cards", "")
+    assert "does not say the platform moved it" in desc
+    assert "duplicates the comment" in desc
+    assert "harmless" not in desc
