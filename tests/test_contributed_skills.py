@@ -72,6 +72,7 @@ def test_the_flow_contract_requires_an_explicit_run_id(declared):
     """
     text = (APP_DIR / declared["aw-agents-flow"]).read_text()
     assert "explicit Agents Platform run ID" in text
+    assert "`Execution context` header" in text and "AW_RUN_ID" in text
     assert "do not search for, infer, or fabricate a run ID" in text
     assert "No terminal action is required in that case" in text
 
