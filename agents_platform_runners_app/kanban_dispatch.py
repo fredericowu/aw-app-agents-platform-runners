@@ -1254,7 +1254,7 @@ async def _dossier_candidates(platform, *, limit: int,
                 key = _norm_id(card.get("page_id"))
                 if not key or key in seen:
                     continue
-                if _below_threshold(card, min_idle):
+                if _below_threshold(card, min_idle, (entry or {}).get("facts")):
                     below += 1
                     continue
                 seen.add(key)
@@ -1286,12 +1286,25 @@ async def _dossier_candidates(platform, *, limit: int,
     return out, report
 
 
-def _below_threshold(card: dict, min_idle: float) -> bool:
+def _person_activity(card: dict, facts: dict | None) -> bool:
+    """True when the card's newest activity is a person's comment or answered ask_human. The
+    ``ask_human`` basis also covers a question we asked that is still pending; that is not a
+    person's answer, so it only counts when nothing is pending and an answer exists."""
+    basis = card.get("idle_basis")
+    if basis == "human_comment":
+        return True
+    if basis != "ask_human":
+        return False
+    ask = (facts or {}).get("ask_human") or {}
+    return not ask.get("pending") and bool(ask.get("latest_answered_at"))
+
+
+def _below_threshold(card: dict, min_idle: float, facts: dict | None = None) -> bool:
     """A Need Human card asked for at 0h that is neither idle ``min_idle`` hours nor showing a
     person's answer/comment as its newest activity is not due yet."""
     if str(card.get("status") or "").strip().lower() != "need human":
         return False
-    if card.get("idle_basis") in ("human_comment", "ask_human"):
+    if _person_activity(card, facts):
         return False
     try:
         return float(card.get("idle_hours") or 0.0) < min_idle
@@ -1315,7 +1328,7 @@ def _dossier_summary(card: dict, facts: dict, min_idle: float) -> dict:
     # trigger to act (a human may have answered); anything else is simply not idle.
     if card.get("stale") is False and not (
             str(card.get("status") or "").strip().lower() == "need human"
-            and basis in ("human_comment", "ask_human")):
+            and _person_activity(card, facts)):
         summary["fresh_activity"] = card.get("stale_reason") or f"fresh activity ({basis})"
     return summary
 

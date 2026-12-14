@@ -256,7 +256,8 @@ def test_lane_change_after_the_dossier_is_not_dispatched():
 def test_need_human_is_asked_at_zero_and_recent_answer_is_kept_unanswered_young_is_dropped():
     # Review finding 3: AP-MT counts a fresh answer as activity, so the query cannot use 24h.
     plat = Platform({"need_human": [[
-        _entry("answered", "Need Human", basis="ask_human", idle=1.0),
+        _entry("answered", "Need Human", basis="ask_human", idle=1.0,
+               ask={"pending": 0, "answered": 1, "latest_answered_at": _iso(1.0)}),
         _entry("comment", "Need Human", basis="human_comment", idle=0.5),
         _entry("young", "Need Human", basis="last_run", idle=5.0),
         _entry("old", "Need Human", basis="last_run", idle=30.0)]]})
@@ -264,3 +265,36 @@ def test_need_human_is_asked_at_zero_and_recent_answer_is_kept_unanswered_young_
     assert plat.calls[1]["min_idle_hours"] == 0.0
     assert {r["page_id"] for r in out["results"]} == {"answered", "comment", "old"}
     assert out["dossier"]["passes"][1]["below_threshold"] == 1
+
+
+def _pending(idle, basis="ask_human"):
+    return _entry("p", "Need Human", basis=basis, idle=idle,
+                  ask={"pending": 1, "answered": 0, "latest_answered_at": None,
+                       "latest_asked_at": _iso(idle)})
+
+
+@pytest.mark.parametrize("idle,eligible", [(6.91, False), (23.99, False), (24.0, True), (30.0, True)])
+def test_need_human_pending_ask_is_selected_only_from_24h_idle(idle, eligible):
+    # Finding 21dff: idle_basis=ask_human for a still-pending question (not an answer) was kept at 6.91h.
+    plat = Platform({"need_human": [[_pending(idle)]]})
+    out = _go(plat, dry_run=True)
+    ids = {r["page_id"] for r in out["results"]}
+    assert (ids == {"p"}) is eligible
+    assert out["dossier"]["passes"][1]["below_threshold"] == (0 if eligible else 1)
+    assert plat.dispatched == [] and plat.calls[1]["min_idle_hours"] == 0.0
+
+
+def test_need_human_answer_newer_than_a_pending_question_state_is_still_kept_young():
+    # an answered question with nothing pending stays a trigger, even when idle is far below 24h
+    plat = Platform({"need_human": [[_entry("a", "Need Human", basis="ask_human", idle=0.2,
+                                            ask={"pending": 0, "answered": 2, "latest_answered_at": _iso(0.2)})]]})
+    assert {r["page_id"] for r in _go(plat, dry_run=True)["results"]} == {"a"}
+
+
+def test_pending_question_past_24h_stays_parked_on_human_never_dispatched():
+    ask = {"pending": 1, "answered": 0, "latest_answered_at": None, "latest_asked_at": _iso(30.0)}
+    plat = Platform({"need_human": [[_entry("p", "Need Human", basis="ask_human", idle=30.0, ask=ask)]]},
+                    questions={"p": {"pending": 1}})
+    out = _go(plat)
+    row = out["results"][0]
+    assert row["skipped"] == "parked-on-human" and plat.dispatched == []
