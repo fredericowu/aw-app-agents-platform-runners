@@ -108,5 +108,6 @@ def test_tool_text_states_card_move_for_both_setting_states(monkeypatch):
     assert "move_kanban_task(status='need_human'" in desc
     assert "does not say the platform moved it" in desc
     assert 'card_move: "server"' in desc
+    assert "replayed: true" in desc and "not already Need Human" in desc
     assert "duplicates the comment" in desc
     assert "harmless" not in desc
