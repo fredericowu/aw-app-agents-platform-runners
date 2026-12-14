@@ -102,3 +102,22 @@ def test_route_missing_page_id_is_soft_and_makes_no_call(client, monkeypatch):
                         lambda *a, **k: called.append(1))
     r = client.post("/hitl/card-moved", json={"status": "Done"})
     assert r.status_code == 200 and r.json()["ok"] is False and not called
+
+
+def test_outcome_error_redirect_and_invalid_url_are_failures(monkeypatch):
+    _stub(monkeypatch, FakeResponse(200, {"outcome": "error"}))
+    with pytest.raises(cm.CardMovedRelayError, match="failed to process"):
+        cm.relay(CONFIG, "abc12345")
+    _stub(monkeypatch, FakeResponse(307, {"detail": "redirect"}))
+    with pytest.raises(cm.CardMovedRelayError, match="307"):
+        cm.relay(CONFIG, "abc12345")
+    _stub(monkeypatch, httpx.InvalidURL("bad url"))
+    with pytest.raises(cm.CardMovedRelayError, match="unreachable"):
+        cm.relay(CONFIG, "abc12345")
+
+
+def test_route_bad_base_url_is_soft_not_500():
+    c = TestClient(routes_mod.build_routes(
+        {"agents_platform_token": "tok", "agents_platform_base": "http://ap-mt:bad"}))
+    r = c.post("/hitl/card-moved", json={"page_id": "abc12345"})
+    assert r.status_code == 200 and r.json()["ok"] is False

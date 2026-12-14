@@ -46,15 +46,20 @@ def relay(config: dict, page_id: str, run_id: str = "") -> dict:
         with httpx.Client(timeout=TIMEOUT_S) as client:
             resp = client.post(url, json=payload,
                                headers={"Authorization": f"Bearer {token}"})
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise CardMovedRelayError(
             f"agents-platform-multitenant unreachable at {url}: {exc}") from exc
-    if resp.status_code >= 400:
+    if not 200 <= resp.status_code < 300:
         raise CardMovedRelayError(
             f"agents-platform-multitenant refused the call ({resp.status_code}): "
             f"{resp.text[:300]}")
     try:
-        return resp.json()
+        result = resp.json()
     except ValueError as exc:
         raise CardMovedRelayError(
             "agents-platform-multitenant returned a non-JSON body") from exc
+    # AP-MT answers 200 {"outcome": "error"} when processing the hint failed.
+    if not isinstance(result, dict) or result.get("outcome") == "error":
+        raise CardMovedRelayError(
+            "agents-platform-multitenant failed to process the card move")
+    return result
