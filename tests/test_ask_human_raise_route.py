@@ -95,3 +95,14 @@ def test_a_reask_after_the_window_gets_a_fresh_key(monkeypatch):
     clock["m"] += mcp_server._ASK_KEY_WINDOW_S + 1
     b, _ = _run(monkeypatch, _ok)
     assert json.loads(a[0].content)["idempotency_key"] != json.loads(b[0].content)["idempotency_key"]
+
+
+def test_tool_text_states_card_move_for_both_setting_states():
+    tools = asyncio.run(mcp_server._list_tools())
+    desc = next(t.description for t in tools if t.name == "ask_human")
+    assert "hq_ask_moves_card" in desc
+    assert "OFF by default" in desc
+    assert "move_kanban_task(status='need_human'" in desc
+    assert "ALSO call" in desc  # still told to move the card themselves
+    assert "does not move Kanban cards" not in desc.replace(
+        "Without that setting this tool does not move Kanban cards", "")

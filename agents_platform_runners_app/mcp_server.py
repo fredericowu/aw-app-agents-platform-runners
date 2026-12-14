@@ -849,9 +849,14 @@ async def _list_tools() -> list[Tool]:
                           "your session is automatically resumed with their answer as the next "
                           "prompt (same mechanism used for Agents Flow wakeups), so simply stop "
                           "here for this turn.\n\n"
-                          "If this run also carries a Kanban card, ALSO call "
-                          "`move_kanban_task(status='need_human', comment=...)` yourself — this "
-                          "tool does not move Kanban cards, it only reaches the human directly."),
+                          "Kanban card: when the platform setting `hq_ask_moves_card` is ON, "
+                          "this call moves the asking run's card to Need Human for you, "
+                          "server-side. That setting is OFF by default, and you cannot tell "
+                          "from here which state it is in, so if this run carries a Kanban "
+                          "card, ALSO call `move_kanban_task(status='need_human', comment=...)` "
+                          "yourself; it is harmless if the platform already moved the card. "
+                          "Without that setting this tool does not move Kanban cards, it only "
+                          "reaches the human directly."),
              inputSchema={"type": "object",
                           "properties": {"question": {"type": "string",
                                                       "description": "The question/decision needed, in plain language. Be specific — this is shown verbatim to the human."}},
