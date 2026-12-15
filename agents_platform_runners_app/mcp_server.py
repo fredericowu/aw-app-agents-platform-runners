@@ -1405,8 +1405,7 @@ async def _list_tools() -> list[Tool]:
                                         "forever": {"type": "boolean", "default": False,
                                                    "description": "Keep re-arming after each wakeup instead of stopping after one retrigger-or-give-up cycle. Default false."},
                                         "debounce_s": {"type": ["integer", "null"],
-                                                      "description": "Override the default 90s wakeup-dedup window for this supervision."}},
-                          "anyOf": [{"required": ["session_id"]}, {"required": ["run_id"]}]}),
+                                                      "description": "Override the default 90s wakeup-dedup window for this supervision."}}}),
         Tool(name="supervise_card",
              description=("Watch a KANBAN CARD instead of a session, and get woken up on YOUR "
                           "OWN session when the work on that card goes idle. Same machinery as "
