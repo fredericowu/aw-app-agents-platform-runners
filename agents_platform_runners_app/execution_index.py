@@ -419,6 +419,10 @@ _REDACTIONS = (
     re.compile(r"\b(?:ntn|secret)_[A-Za-z0-9_-]{8,}"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}"),
     re.compile(r"(?i)(\bX-Api-Key\s*:\s*)[^\s,;\"']+"),
+    # Redis/DB URL passwords: scheme://user:PASS@host
+    re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]*:)[^\s@/]+(?=@)"),
+    # Opaque token/secret/password assignments (AW_GATEWAY_BEARER_TOKEN=..., export X_TOKEN=...)
+    re.compile(r"(?i)(\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|BEARER)[A-Z0-9_]*\s*=\s*)[^\s,;\"']+"),
 )
 
 

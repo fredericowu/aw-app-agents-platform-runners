@@ -919,7 +919,15 @@ def dispatch_turn(*, client, name: str, run_id: str, prompt: str, cli: str = "cl
         f"printf '%s' {_sh(run_id)} > /home/ubuntu/.aw-warm/current_run_id && "
         f"printf '%s' {_sh(turn_env)} > /home/ubuntu/.aw-warm/turn_env"
     )
-    rc, out = c.exec_run(["sh", "-c", setup_cmd])
+    try:
+        rc, out = c.exec_run(["sh", "-c", setup_cmd])
+    except Exception as e:
+        # Still before the FIFO write. A container that exited after readiness
+        # is still discoverable (remove=False), so exec raises APIError here.
+        detail = _not_running_detail(client, name)
+        if detail:
+            raise WarmContainerNotRunning(f"warm container died before the turn was written: {detail}") from e
+        raise
     if rc != 0:
         raise RuntimeError(
             f"warm_pool.dispatch_turn: failed to set current_run_id/turn_env on {name}: "

@@ -116,3 +116,48 @@ def test_wait_ready_ready_returns_immediately(fast):
     c = MagicMock()
     c.exec_run.return_value = (0, b"")
     warm_pool._wait_ready(_client(c), "aw-warm-x", timeout_s=3)
+
+
+# ---- review fixes: exited-but-discoverable container, credential redaction
+
+def test_dispatch_turn_exited_but_discoverable_container_raises_not_running():
+    c = MagicMock()
+    c.exec_run.side_effect = RuntimeError("409 Client Error: container is not running")
+    c.status = "exited"
+    c.attrs = {"State": {"Status": "exited", "ExitCode": 137}}
+    c.logs.return_value = b"boom"
+    client = MagicMock()
+    client.containers.get.return_value = c
+    with pytest.raises(warm_pool.WarmContainerNotRunning) as ei:
+        warm_pool.dispatch_turn(client=client, name="warm-x", prompt="hi", run_id="r")
+    assert "exit_code=137" in str(ei.value)
+
+
+def test_dispatch_turn_exec_error_on_running_container_is_not_masked():
+    c = MagicMock()
+    c.exec_run.side_effect = RuntimeError("daemon hiccup")
+    c.status = "running"
+    c.attrs = {"State": {"Status": "running"}}
+    client = MagicMock()
+    client.containers.get.return_value = c
+    with pytest.raises(RuntimeError) as ei:
+        warm_pool.dispatch_turn(client=client, name="warm-x", prompt="hi", run_id="r")
+    assert not isinstance(ei.value, warm_pool.WarmContainerNotRunning)
+
+
+def test_redis_url_password_and_gateway_token_assignment_are_scrubbed():
+    from agents_platform_runners_app.execution_index import redact
+    out = redact("AW_GATEWAY_BEARER_TOKEN=exampleopaquevalue redis://:examplepass@localhost:6379/1")
+    assert "exampleopaquevalue" not in out and "examplepass" not in out
+    assert "localhost:6379" in out
+
+
+def test_not_running_detail_scrubs_log_tail_credentials():
+    c = MagicMock()
+    c.status = "exited"
+    c.attrs = {"State": {"ExitCode": 1}}
+    c.logs.return_value = b"AW_GATEWAY_BEARER_TOKEN=exampleopaquevalue redis://:examplepass@h:6379/1"
+    client = MagicMock()
+    client.containers.get.return_value = c
+    d = warm_pool._not_running_detail(client, "n")
+    assert "exampleopaquevalue" not in d and "examplepass" not in d
