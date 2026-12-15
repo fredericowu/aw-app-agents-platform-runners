@@ -118,3 +118,61 @@ def _join_spawned():
     for t in threading.enumerate():
         if t.name.startswith("runner-exec-") and t is not threading.current_thread():
             t.join(timeout=5)
+
+
+class _FakeRedis:
+    def __init__(self, taken=False, boom=False):
+        self.taken, self.boom, self.calls = taken, boom, []
+
+    def set(self, key, value, nx=False, ex=None):
+        if self.boom:
+            raise ConnectionError("redis down")
+        self.calls.append((key, nx, ex))
+        return not self.taken
+
+    def close(self):
+        pass
+
+
+def _spawn_capture(monkeypatch):
+    spawned: list = []
+    monkeypatch.setattr(execute_mod, "_run_job_blocking",
+                        lambda job, redis_url: spawned.append(job.get("run_id")))
+    return spawned
+
+
+def test_claim_won_starts_the_job_and_sets_nx_with_ttl(monkeypatch):
+    _clear_started()
+    spawned = _spawn_capture(monkeypatch)
+    fake = _FakeRedis()
+    monkeypatch.setattr(execute_mod, "_redis_client", lambda url: fake)
+
+    assert execute_mod.start_job({"run_id": "claim-won"}, "redis://x") is True
+
+    _join_spawned()
+    assert spawned == ["claim-won"]
+    assert fake.calls == [("run:claim-won:dispatched", True, execute_mod._DISPATCH_CLAIM_TTL_S)]
+
+
+def test_claim_lost_to_another_worker_is_a_duplicate(monkeypatch):
+    """Empty in-memory guard (a different worker), Redis already holds the key."""
+    _clear_started()
+    spawned = _spawn_capture(monkeypatch)
+    monkeypatch.setattr(execute_mod, "_redis_client", lambda url: _FakeRedis(taken=True))
+
+    assert execute_mod.start_job({"run_id": "claim-lost"}, "redis://x") is False
+
+    _join_spawned()
+    assert spawned == []
+
+
+def test_redis_down_falls_back_to_the_in_memory_guard(monkeypatch):
+    _clear_started()
+    spawned = _spawn_capture(monkeypatch)
+    monkeypatch.setattr(execute_mod, "_redis_client", lambda url: _FakeRedis(boom=True))
+
+    assert execute_mod.start_job({"run_id": "redis-down"}, "redis://x") is True
+    assert execute_mod.start_job({"run_id": "redis-down"}, "redis://x") is False
+
+    _join_spawned()
+    assert spawned == ["redis-down"]
