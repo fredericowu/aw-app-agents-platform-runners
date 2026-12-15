@@ -1343,7 +1343,11 @@ async def _list_tools() -> list[Tool]:
                                                      "description": "The lock id to cancel. REQUIRED."}},
                           "required": ["lock_id"]}),
         Tool(name="supervise",
-             description=("Watch another session's whole run chain (that session plus every "
+             description=("Accepts EITHER a session_id or a run_id (pass a run_id as session_id "
+                          "or as `run_id`; it is resolved to its session server-side, so you can "
+                          "supervise straight from run_agent_async's run_id). A run with no "
+                          "session yet is rejected.\n\n"
+                          "Watch another session's whole run chain (that session plus every "
                           "descendant session/run it spawns) and get woken up on YOUR OWN "
                           "session exactly once when that chain goes idle (no running work "
                           "anywhere in it for 60s). Profile-agnostic mechanism — any agent can "
@@ -1395,12 +1399,13 @@ async def _list_tools() -> list[Tool]:
                           "call_me_back does not."),
              inputSchema={"type": "object",
                           "properties": {"session_id": {"type": "string",
-                                                        "description": "The session_id to supervise. REQUIRED."},
+                                                        "description": "The session_id to supervise, OR a run_id (32-hex or hyphenated) — a run_id is resolved to its session server-side. Give this or `run_id`."},
+                                        "run_id": {"type": "string",
+                                                   "description": "Alias: the run_id whose session to supervise (e.g. straight from run_agent_async). Used when session_id is omitted."},
                                         "forever": {"type": "boolean", "default": False,
                                                    "description": "Keep re-arming after each wakeup instead of stopping after one retrigger-or-give-up cycle. Default false."},
                                         "debounce_s": {"type": ["integer", "null"],
-                                                      "description": "Override the default 90s wakeup-dedup window for this supervision."}},
-                          "required": ["session_id"]}),
+                                                      "description": "Override the default 90s wakeup-dedup window for this supervision."}}}),
         Tool(name="supervise_card",
              description=("Watch a KANBAN CARD instead of a session, and get woken up on YOUR "
                           "OWN session when the work on that card goes idle. Same machinery as "
@@ -1461,7 +1466,7 @@ async def _list_tools() -> list[Tool]:
                           "properties": {"supervision_id": {"type": ["string", "null"],
                                                             "description": "The supervision_id returned by `supervise`/`supervise_card`."},
                                          "target_session_id": {"type": ["string", "null"],
-                                                               "description": "Stop every armed supervision WATCHING this session. Need not be your own."},
+                                                               "description": "Stop every armed supervision WATCHING this session (a run_id is also accepted and resolved to its session). Need not be your own."},
                                          "notion_task_id": {"type": ["string", "null"],
                                                             "description": "Stop every armed supervision watching this Kanban card."},
                                          "caller_session_id": {"type": ["string", "null"],
@@ -4295,10 +4300,12 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             own_run_id = _caller_run_id(args)
             if not own_run_id:
                 return _err(400, "Could not identify this run — this tool only works inside a docker CLI agent run.")
-            session_id = args.get("session_id")
+            # Either a session_id or a run_id; the backend resolves a run_id to
+            # its session (and still applies the self-supervision guard).
+            session_id = args.get("session_id") or args.get("run_id")
             if not session_id:
-                return _err(400, "session_id is required")
-            if (err := _session_id_format_error(session_id)) is not None:
+                return _err(400, "session_id (or run_id) is required")
+            if not _RUN_ID_HEX32_RE.match(session_id) and (err := _session_id_format_error(session_id)) is not None:
                 return err
             r = await c.post(f"{BASE}/api/supervisions",
                              json={"caller_run_id": own_run_id, "target_session_id": session_id,

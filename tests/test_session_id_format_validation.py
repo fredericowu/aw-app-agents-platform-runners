@@ -125,20 +125,30 @@ def test_run_agent_async_without_session_id_still_works():
 
 # --- supervise -----------------------------------------------------------
 
-def test_supervise_rejects_hex32_without_touching_backend(monkeypatch):
+def test_supervise_accepts_run_id_and_forwards_it_for_backend_resolution(monkeypatch):
+    monkeypatch.setenv("AW_RUN_ID", "own-run-1")
+    recorder: list = []
+    _patch_client(monkeypatch, recorder, json_body={"ok": True, "supervision_id": "sup-1"})
+
+    for args in ({"session_id": RUN_ID_HEX32}, {"run_id": RUN_ID_HEX32}):
+        recorder.clear()
+        result = asyncio.run(mcp_server._call_tool("supervise", args))
+        assert _err_payload(result).get("error") is not True
+        assert len(recorder) == 1
+        assert json.loads(recorder[0].content)["target_session_id"] == RUN_ID_HEX32
+
+
+def test_supervise_still_rejects_garbage_ids_without_touching_backend(monkeypatch):
     monkeypatch.setenv("AW_RUN_ID", "own-run-1")
     recorder: list = []
     _patch_client(monkeypatch, recorder)
 
-    result = asyncio.run(mcp_server._call_tool(
-        "supervise", {"session_id": RUN_ID_HEX32},
-    ))
+    result = asyncio.run(mcp_server._call_tool("supervise", {"session_id": "not-an-id"}))
 
     payload = _err_payload(result)
     assert payload["error"] is True
     assert payload["status"] == 400
-    assert "run_id" in payload["message"]
-    assert recorder == [], "malformed session_id must not reach the backend"
+    assert recorder == [], "malformed id must not reach the backend"
 
 
 @pytest.mark.parametrize("session_id", [V4, V7])
