@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -194,27 +193,31 @@ def test_loops_run_concurrently_not_sequentially(monkeypatch):
     this replaces paid the full sum as its own critical path, which is what
     pushed ``work_loop(loops=["deploy","attention","ready"])`` past the
     caller's tool-call timeout even though each loop alone was fast."""
-    SLEEP_S = 0.05
+    # Deterministic rendezvous instead of a wall-clock bound: each loop signals
+    # it started, then waits for the other. Run sequentially, the first loop
+    # would wait forever for a peer that has not started (-> TimeoutError);
+    # run concurrently, both rendezvous at once. Independent of runner load
+    # (a 0.05s sleep vs a 1.5x elapsed bound flaked on the shared CI runner).
+    started = {"a": asyncio.Event(), "b": asyncio.Event()}
 
-    async def _slow_a(ctx):
-        await asyncio.sleep(SLEEP_S)
-        return {"name": "a"}, [], []
+    async def _rendezvous(me, peer):
+        started[me].set()
+        await asyncio.wait_for(started[peer].wait(), timeout=2.0)
+        return {"name": me}, [], []
 
-    async def _slow_b(ctx):
-        await asyncio.sleep(SLEEP_S)
-        return {"name": "b"}, [], []
+    async def _loop_a(ctx):
+        return await _rendezvous("a", "b")
 
-    monkeypatch.setitem(wl.LOOP_FUNCS, "deploy", _slow_a)
-    monkeypatch.setitem(wl.LOOP_FUNCS, "attention", _slow_b)
+    async def _loop_b(ctx):
+        return await _rendezvous("b", "a")
 
-    start = time.monotonic()
+    monkeypatch.setitem(wl.LOOP_FUNCS, "deploy", _loop_a)
+    monkeypatch.setitem(wl.LOOP_FUNCS, "attention", _loop_b)
+
     result = _run(_ctx(FakeBoard()), ["deploy", "attention"])
-    elapsed = time.monotonic() - start
 
-    assert result["deploy"] == {"name": "a"}
-    assert result["attention"] == {"name": "b"}
-    # Sequential would cost >= 2 * SLEEP_S; concurrent costs ~= 1 * SLEEP_S.
-    assert elapsed < SLEEP_S * 1.5, f"loops ran sequentially (elapsed={elapsed})"
+    assert result["deploy"] == {"name": "a"}, result
+    assert result["attention"] == {"name": "b"}, result
 
 
 def test_ok_stays_true_when_only_reserved_loops_were_requested():
