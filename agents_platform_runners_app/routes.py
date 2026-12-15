@@ -1133,7 +1133,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         # retries when the POST fails) must be a no-op, not a second agent on
         # the same run — see start_job's _STARTED_RUN_IDS. Either way the
         # caller's next step is identical: attach to run:{run_id}:events.
-        started = execute_mod.start_job(job, redis_url)
+        started = await asyncio.to_thread(execute_mod.start_job, job, redis_url)
         return {"run_id": run_id, "status": "started" if started else "duplicate"}
 
     @app.post("/abort", dependencies=[Depends(require_execute_secret)])

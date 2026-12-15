@@ -4429,12 +4429,67 @@ _STARTED_RUN_IDS: "OrderedDict[str, None]" = OrderedDict()
 _STARTED_RUN_IDS_LOCK = threading.Lock()
 _STARTED_RUN_IDS_MAX = 2048
 
+# The in-memory guard above is per process, and the workspace core runs several
+# workers, so a retried POST usually lands on a worker that never saw the run id.
+# The first claim therefore also goes into the shared Redis, SET NX with a TTL.
+_DISPATCH_CLAIM_TTL_S = 3600
+_DISPATCH_CLAIM_TIMEOUT_S = 2
+
+
+def _claim_dispatch(redis_url: str, run_id: str, token: str) -> bool:
+    """True when this call owns ``run_id`` across all workers.
+
+    Fails open: if Redis cannot be reached the in-memory guard stands alone and
+    the job still starts. Short timeouts keep a stalled Redis inside the
+    caller's handshake budget."""
+    r = None
+    try:
+        import redis  # sync client
+        r = redis.from_url(redis_url, decode_responses=True,
+                           socket_connect_timeout=_DISPATCH_CLAIM_TIMEOUT_S,
+                           socket_timeout=_DISPATCH_CLAIM_TIMEOUT_S)
+        return bool(r.set(f"run:{run_id}:dispatched", token, nx=True, ex=_DISPATCH_CLAIM_TTL_S))
+    except Exception as exc:
+        log.warning("execute: run=%s dispatch claim unavailable (%s); using in-memory guard only",
+                    run_id, exc)
+        return True
+    finally:
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+
+
+_RELEASE_IF_OWNER_LUA = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end return 0"
+
+
+def _release_dispatch(redis_url: str, run_id: str, token: str) -> None:
+    """Drop our claim after a failed launch, only if it is still ours."""
+    with _STARTED_RUN_IDS_LOCK:
+        _STARTED_RUN_IDS.pop(run_id, None)
+    r = None
+    try:
+        import redis
+        r = redis.from_url(redis_url, decode_responses=True,
+                           socket_connect_timeout=_DISPATCH_CLAIM_TIMEOUT_S,
+                           socket_timeout=_DISPATCH_CLAIM_TIMEOUT_S)
+        r.eval(_RELEASE_IF_OWNER_LUA, 1, f"run:{run_id}:dispatched", token)
+    except Exception as exc:
+        log.warning("execute: run=%s could not release dispatch claim (%s)", run_id, exc)
+    finally:
+        if r is not None:
+            try:
+                r.close()
+            except Exception:
+                pass
+
 
 def start_job(job: dict, redis_url: str) -> bool:
     """Fire-and-forget: launch `_run_job_blocking` in a background thread.
 
     Returns True when this call started the job, False when ``run_id`` was
-    already dispatched by this process (a retried handshake) and nothing new
+    already dispatched by this process or another worker (a retried handshake) and nothing new
     was spawned."""
     run_id = job.get("run_id") or ""
     if run_id:
@@ -4445,8 +4500,17 @@ def start_job(job: dict, redis_url: str) -> bool:
             _STARTED_RUN_IDS[run_id] = None
             while len(_STARTED_RUN_IDS) > _STARTED_RUN_IDS_MAX:
                 _STARTED_RUN_IDS.popitem(last=False)
+        token = uuid.uuid4().hex
+        if not _claim_dispatch(redis_url, run_id, token):
+            log.info("execute: run=%s already claimed by another worker — ignoring duplicate", run_id)
+            return False
     t = threading.Thread(target=_run_job_blocking, args=(job, redis_url),
                          name=f"runner-exec-{run_id or uuid.uuid4().hex[:8]}",
                          daemon=True)
-    t.start()
+    try:
+        t.start()
+    except BaseException:
+        if run_id:
+            _release_dispatch(redis_url, run_id, token)
+        raise
     return True
