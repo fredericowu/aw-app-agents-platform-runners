@@ -117,7 +117,7 @@ def _spawn_errors(state) -> list:
     stop the run there — so matching on "spawn_error" alone would conflate
     the failure being asserted about with the test's own stopping mechanism.
     """
-    return [line for line in state["published"] if "dispatch warm turn" in line]
+    return [line for line in state["published"] if "stage=warm_dispatch" in line]
 
 
 # --------------------------------------------------------------------------
