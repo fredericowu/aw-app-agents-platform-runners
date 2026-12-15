@@ -121,6 +121,8 @@ def _join_spawned():
 
 
 class _FakeRedis:
+    store: dict = {}
+
     def __init__(self, taken=False, boom=False):
         self.taken, self.boom, self.calls = taken, boom, []
 
@@ -128,10 +130,25 @@ class _FakeRedis:
         if self.boom:
             raise ConnectionError("redis down")
         self.calls.append((key, nx, ex))
-        return not self.taken
+        if self.taken or (nx and key in self.store):
+            return False
+        self.store[key] = value
+        return True
+
+    def eval(self, script, n, key, token):
+        if self.store.get(key) == token:
+            del self.store[key]
+            return 1
+        return 0
 
     def close(self):
         pass
+
+
+def _patch_redis(monkeypatch, fake):
+    import redis
+    _FakeRedis.store = {}
+    monkeypatch.setattr(redis, "from_url", lambda *a, **k: fake)
 
 
 def _spawn_capture(monkeypatch):
@@ -145,7 +162,7 @@ def test_claim_won_starts_the_job_and_sets_nx_with_ttl(monkeypatch):
     _clear_started()
     spawned = _spawn_capture(monkeypatch)
     fake = _FakeRedis()
-    monkeypatch.setattr(execute_mod, "_redis_client", lambda url: fake)
+    _patch_redis(monkeypatch, fake)
 
     assert execute_mod.start_job({"run_id": "claim-won"}, "redis://x") is True
 
@@ -158,7 +175,7 @@ def test_claim_lost_to_another_worker_is_a_duplicate(monkeypatch):
     """Empty in-memory guard (a different worker), Redis already holds the key."""
     _clear_started()
     spawned = _spawn_capture(monkeypatch)
-    monkeypatch.setattr(execute_mod, "_redis_client", lambda url: _FakeRedis(taken=True))
+    _patch_redis(monkeypatch, _FakeRedis(taken=True))
 
     assert execute_mod.start_job({"run_id": "claim-lost"}, "redis://x") is False
 
@@ -169,10 +186,70 @@ def test_claim_lost_to_another_worker_is_a_duplicate(monkeypatch):
 def test_redis_down_falls_back_to_the_in_memory_guard(monkeypatch):
     _clear_started()
     spawned = _spawn_capture(monkeypatch)
-    monkeypatch.setattr(execute_mod, "_redis_client", lambda url: _FakeRedis(boom=True))
+    _patch_redis(monkeypatch, _FakeRedis(boom=True))
 
     assert execute_mod.start_job({"run_id": "redis-down"}, "redis://x") is True
     assert execute_mod.start_job({"run_id": "redis-down"}, "redis://x") is False
 
     _join_spawned()
     assert spawned == ["redis-down"]
+
+
+def test_failed_thread_launch_releases_the_claim_for_a_retry(monkeypatch):
+    _clear_started()
+    spawned = _spawn_capture(monkeypatch)
+    fake = _FakeRedis()
+    _patch_redis(monkeypatch, fake)
+
+    real_start = threading.Thread.start
+    monkeypatch.setattr(threading.Thread, "start",
+                        lambda self: (_ for _ in ()).throw(RuntimeError("can't start new thread")))
+    try:
+        execute_mod.start_job({"run_id": "launch-fail"}, "redis://x")
+        raise AssertionError("expected RuntimeError")
+    except RuntimeError:
+        pass
+    monkeypatch.setattr(threading.Thread, "start", real_start)
+
+    assert "run:launch-fail:dispatched" not in fake.store
+    assert execute_mod.start_job({"run_id": "launch-fail"}, "redis://x") is True
+    _join_spawned()
+    assert spawned == ["launch-fail"]
+
+
+def test_release_never_deletes_another_workers_claim(monkeypatch):
+    _clear_started()
+    fake = _FakeRedis()
+    _patch_redis(monkeypatch, fake)
+    fake.store["run:r:dispatched"] = "someone-else"
+    execute_mod._release_dispatch("redis://x", "r", "my-token")
+    assert fake.store["run:r:dispatched"] == "someone-else"
+
+
+def test_a_stalled_claim_does_not_block_the_event_loop(monkeypatch):
+    """The route offloads start_job, so other requests stay responsive."""
+    import asyncio
+    import time
+    _clear_started()
+    monkeypatch.setattr(execute_mod, "CONTAINER_SOCKET", "unix:///fake.sock")
+    monkeypatch.setattr(execute_mod, "_run_job_blocking", lambda job, redis_url: None)
+
+    def slow_claim(url, rid, token):
+        time.sleep(1.0)
+        return True
+    monkeypatch.setattr(execute_mod, "_claim_dispatch", slow_claim)
+
+    import httpx
+    app_routes = build_routes({"execute_secret": "s3cr3t", "shared_redis_url": "redis://x:6379/0"})
+
+    async def main():
+        transport = httpx.ASGITransport(app=app_routes)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            slow = asyncio.create_task(c.post("/execute", headers={"x-runner-secret": "s3cr3t"},
+                                              json={"run_id": "stall", "prompt": "hi"}))
+            t0 = time.monotonic()
+            await asyncio.sleep(0.1)  # a blocked loop would only wake after the 1s claim
+            tick = time.monotonic() - t0
+            await slow
+            return tick
+    assert asyncio.run(main()) < 0.5
