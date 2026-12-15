@@ -117,6 +117,18 @@ class WarmPoolFull(RuntimeError):
     container keeps it however full the pool is.
     """
 
+class WarmContainerNotRunning(RuntimeError):
+    """The warm container is gone or not running before any turn was written
+    to it (never ready within `_wait_ready`'s bound, reaped, or vanished).
+
+    Like `WarmPoolFull`, execute.py's warm branch catches this one and falls
+    through to the cold path: nothing was written to the FIFO yet, so the
+    turn is still safely re-runnable. The message carries the container
+    status, exit code and a log tail so a failed fallback is diagnosable.
+    Failures AFTER the FIFO write never use this type and stay terminal.
+    """
+
+
 # Mirrors agents-platform's warm_pool.GENERATION_KEY exactly — deliberately
 # the SAME Redis key, on the SAME shared Redis instance (this app's
 # shared_redis_url secret talks to the same instance as agents-platform's
@@ -595,9 +607,38 @@ def maybe_reap(client) -> None:
     threading.Thread(target=lambda: reap(client), name="warm-reap", daemon=True).start()
 
 
+def _not_running_detail(client, name: str) -> str | None:
+    """None if the container exists and is running, else one line saying why
+    not (status, exit code, scrubbed log tail)."""
+    try:
+        c = client.containers.get(name)
+    except Exception as e:  # NotFound once the reaper removed it, or a daemon error
+        return f"container {name} not found ({type(e).__name__}: {str(e)[:200]})"
+    try:
+        c.reload()
+        state = (c.attrs or {}).get("State") or {}
+        status = c.status or state.get("Status") or "unknown"
+    except Exception as e:
+        return f"container {name} state unreadable ({type(e).__name__}: {str(e)[:200]})"
+    if status == "running":
+        return None
+    tail = ""
+    try:
+        from .execution_index import redact
+        tail = redact(c.logs(tail=15).decode("utf-8", "replace").strip())[-600:]
+    except Exception:
+        pass
+    detail = f"container {name} status={status} exit_code={state.get('ExitCode')}"
+    return detail + (f" log_tail={tail!r}" if tail else "")
+
+
 def _wait_ready(client, name: str, timeout_s: float = 10.0) -> None:
     """Bounded, coarse wait for the wrapper's ready marker right after
-    spawning a brand-new warm container — one-time cost on creation only."""
+    spawning a brand-new warm container — one-time cost on creation only.
+
+    A container that is up but not yet ready is still let through (the
+    wrapper catches up); one that is not running at the deadline raises
+    `WarmContainerNotRunning` so the caller can fall back to a cold spawn."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
@@ -608,6 +649,9 @@ def _wait_ready(client, name: str, timeout_s: float = 10.0) -> None:
         except Exception:
             pass
         time.sleep(0.3)
+    detail = _not_running_detail(client, name)
+    if detail:
+        raise WarmContainerNotRunning(f"warm container not ready within {timeout_s:.0f}s: {detail}")
     log.warning("warm_pool: %s did not report ready within %.0fs — proceeding anyway",
                name, timeout_s)
 
@@ -852,7 +896,13 @@ def dispatch_turn(*, client, name: str, run_id: str, prompt: str, cli: str = "cl
     original's subprocess `docker exec -i ... | cat > fifo_in` translated to
     this app's SDK-based docker access).
     """
-    c = client.containers.get(name)
+    try:
+        c = client.containers.get(name)
+    except Exception as e:
+        # Before the FIFO write: nothing was delivered, safe to fall back cold.
+        raise WarmContainerNotRunning(
+            f"warm container vanished before the turn was written: "
+            f"{type(e).__name__}: {str(e)[:200]}") from e
 
     turn_env = (
         f"export AW_RUN_ID={_sh(run_id)}\nexport NOTION_TASK_ID={_sh(notion_task_id)}\n"

@@ -1411,10 +1411,7 @@ def _run_cold_agent_with_retry(client, image, kwargs: dict, container, run_id: s
                 container = client.containers.run(image, **kwargs)
             except Exception as e:
                 log.exception("execute: retry spawn failed run=%s (attempt %d)", run_id, attempt)
-                _publish_line(r, run_id, json.dumps({
-                    "type": "result", "subtype": "spawn_error", "is_error": True,
-                    "result": f"runner failed to respawn container on retry: {e}",
-                }))
+                _publish_line(r, run_id, _spawn_error_line("cold_respawn", e))
                 return 1
 
         try:
@@ -1540,6 +1537,19 @@ def job_workspace_access(job: dict) -> bool:
     Fail-CLOSED, byte-for-byte what agents-platform's executor.py does.
     """
     return bool((job.get("permissions") or {}).get("workspace_access", False))
+
+
+def _spawn_error_line(stage: str, detail: object) -> str:
+    """The `spawn_error` result frame. AP-MT builds its cli.error from
+    `errors[]`, not `result`, so the text must ride in both — otherwise the
+    run shows exit 1 with an empty message (run 4c64b23f, 2026-12-15).
+    Scrubbed of secrets; never empty."""
+    reason = execution_index.redact(str(detail or "").strip())[:1000] or "no detail from the runner"
+    text = f"stage={stage}: {reason}"
+    return json.dumps({
+        "type": "result", "subtype": "spawn_error", "is_error": True,
+        "result": text, "errors": [text],
+    })
 
 
 def _publish_line(r, run_id: str, line: str) -> None:
@@ -4181,7 +4191,7 @@ def _run_job_blocking(job: dict, redis_url: str) -> None:
                 _dispatch_warm_turn(client, job, redis_url, r)
                 execution_index.start_after_stream_done(run_id, redis_url)
                 funnel_hook.start(run_id, job)
-            except warm_pool.WarmPoolFull as e:
+            except (warm_pool.WarmPoolFull, warm_pool.WarmContainerNotRunning) as e:
                 # The pool ceiling is a REFUSAL to go warm, not a failure of
                 # the run: fall through to the cold/ephemeral path below,
                 # which predates warm mode and is correct for every CLI.
@@ -4192,10 +4202,7 @@ def _run_job_blocking(job: dict, redis_url: str) -> None:
                 pool_full = True
             except Exception as e:
                 log.exception("execute: warm dispatch failed run=%s", run_id)
-                _publish_line(r, run_id, json.dumps({
-                    "type": "result", "subtype": "spawn_error", "is_error": True,
-                    "result": f"runner failed to dispatch warm turn: {e}",
-                }))
+                _publish_line(r, run_id, _spawn_error_line("warm_dispatch", e))
                 _publish_done(r, run_id, 1)
                 execution_index.start(run_id)
                 funnel_hook.start(run_id, job)
@@ -4270,10 +4277,7 @@ def _run_job_blocking(job: dict, redis_url: str) -> None:
         return
     except Exception as e:
         log.exception("execute: container spawn failed run=%s", run_id)
-        _publish_line(r, run_id, json.dumps({
-            "type": "result", "subtype": "spawn_error", "is_error": True,
-            "result": f"runner failed to spawn container: {e}",
-        }))
+        _publish_line(r, run_id, _spawn_error_line("cold_spawn", e))
         _publish_done(r, run_id, 1)
         execution_index.start(run_id)
         funnel_hook.start(run_id, job)
