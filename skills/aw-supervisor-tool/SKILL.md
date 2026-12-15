@@ -12,7 +12,7 @@ it stopped) — deciding whether that's good or bad is on the calling agent.
 ## The 4 tools
 
 ```
-supervise(session_id, forever=false, debounce_s?) → {supervision_id, existing: bool}
+supervise(session_id | run_id, forever=false, debounce_s?) → {supervision_id, existing: bool}
 stop_supervisor(supervision_id | target_session_id | notion_task_id | caller_session_id) → {ok, stopped:[ids], count}
 supervisor_status(supervision_id?)
   → without arg: your own supervisions [{supervision_id, target_session_id, status, forever, wakeup_count}]
@@ -63,8 +63,16 @@ supervision has to be re-armed with `supervise`.
 uses). Idempotent: calling `supervise` again for the same target session
 returns the existing supervision instead of arming a duplicate.
 
-Rejected if `session_id` doesn't exist, or if it's your own session
-(guaranteed self-trigger loop).
+**Run id or session id — either works.** `session_id` (or the alias
+`run_id`) takes a session UUID or a run id (32-hex, or hyphenated). The
+backend tries it as a session first, then as a run id mapped to that run's
+`session_id`, so you can pass the `run_id` straight from `run_agent_async`
+without looking the session up. `stop_supervisor(target_session_id=...)` and
+`list_supervisors(target_session_id/caller_session_id=...)` accept a run id
+the same way. A run that has no session yet is rejected.
+
+Rejected if the id resolves to nothing, or if it resolves to your own session
+(guaranteed self-trigger loop — a run_id of your own session is caught too).
 
 ### Idempotent by CHAIN, not just by session
 
