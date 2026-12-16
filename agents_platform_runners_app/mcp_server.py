@@ -922,6 +922,56 @@ async def _list_tools() -> list[Tool]:
                                          "reason": {"type": "string",
                                                     "description": "Why no answer is needed (1 to 500 characters)."}},
                           "required": ["question_id", "reason"]}),
+        Tool(name="list_human_questions",
+             description=("OWNER ONLY. List waiting human questions (ask_human questions and "
+                          "Need Human card rows) so the owner can decide which to dismiss. "
+                          "Each item has id, kind (ask_human | card_need_human), status, agent, "
+                          "workspace, created_at, age_days, card_id and a short scrubbed text. "
+                          "Oldest first; the result says `total` and `truncated`. Defaults to "
+                          "status=pending, kind=all. Works only from the owner's Telegram "
+                          "session; any other caller gets the same generic 'not found'. "
+                          "Read-only."),
+             inputSchema={"type": "object",
+                          "properties": {"status": {"type": "string",
+                                                    "enum": ["pending", "answered", "cancelled",
+                                                             "resolved", "superseded", "all"]},
+                                         "kind": {"type": "string",
+                                                  "enum": ["all", "ask_human", "card_need_human"]},
+                                         "agent": {"type": "string", "description": "Agent slug."},
+                                         "workspace": {"type": "string"},
+                                         "older_than_days": {"type": "integer", "minimum": 1, "maximum": 36500,
+                                                             "description": "Only questions created more than this many days ago."},
+                                         "limit": {"type": "integer", "minimum": 1,
+                                                   "description": "Default 50, max 200."}}}),
+        Tool(name="owner_dismiss_human_questions",
+             description=("OWNER ONLY. Dismiss waiting human questions in bulk, by `ids` (up to "
+                          "100, from list_human_questions) or by `older_than_days` plus an "
+                          "explicit `kind`. `reason` (1 to 500 characters) is required and "
+                          "recorded. ALWAYS call it first with dry_run=true, show the owner the "
+                          "would_dismiss list, and apply (dry_run=false) only after they agree. "
+                          "Age alone never moves a card: an age selection of ask_human "
+                          "questions only comments on the card, which STAYS in Need Human, and "
+                          "a card row will reappear for it. Moving a card needs ids, or "
+                          "older_than_days with kind=card_need_human. kind=all is valid only "
+                          "with ids. Returns {dismissed | would_dismiss, skipped, truncated, "
+                          "dry_run}; a refusal or bad input is returned verbatim. Works only "
+                          "from the owner's Telegram session; any other caller gets the same "
+                          "generic 'not found'. If a non-dry-run call fails in transport the "
+                          "dismissal is UNCONFIRMED: call list_human_questions before "
+                          "repeating it."),
+             inputSchema={"type": "object",
+                          "properties": {"ids": {"type": "array", "items": {"type": "string"},
+                                                 "maxItems": 100,
+                                                 "description": "Full ids of the questions to dismiss."},
+                                         "older_than_days": {"type": "integer", "minimum": 1, "maximum": 36500},
+                                         "kind": {"type": "string",
+                                                  "enum": ["all", "ask_human", "card_need_human"]},
+                                         "workspace": {"type": "string"},
+                                         "reason": {"type": "string",
+                                                    "description": "Why they are dismissed (1 to 500 characters)."},
+                                         "dry_run": {"type": "boolean",
+                                                     "description": "Default false. Preview only when true."}},
+                          "required": ["reason"]}),
         Tool(name="list_errored_agents",
              description=("OWNER ONLY. List agents whose newest run failed and that nothing "
                           "has picked up since: the session's newest run is an error (or an "
@@ -4089,6 +4139,53 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
                                  "UNCONFIRMED, check the question's status before "
                                  f"retrying ({type(exc).__name__})")
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+        if name == "list_human_questions":
+            own_run_id = _caller_run_id(args)
+            if not own_run_id:
+                return _err(400, "Could not identify this run — this tool only works inside a docker CLI agent run.")
+            body = {"run_id": own_run_id}
+            for k in ("status", "kind", "agent", "workspace", "older_than_days", "limit"):
+                if args.get(k) not in (None, ""):
+                    body[k] = args[k]
+            r = await c.post(f"{BASE}/api/owner-ops/human-questions/list", json=body)
+            return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+        if name == "owner_dismiss_human_questions":
+            own_run_id = _caller_run_id(args)
+            if not own_run_id:
+                return _err(400, "Could not identify this run — this tool only works inside a docker CLI agent run.")
+            reason = args.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                return _err(400, "reason is required")
+            body = {"run_id": own_run_id, "reason": reason}
+            for k in ("ids", "older_than_days", "kind", "workspace"):
+                if args.get(k) not in (None, ""):
+                    body[k] = args[k]
+            dry_run = args.get("dry_run")
+            if dry_run is not None:
+                body["dry_run"] = dry_run
+            # Identity is the run id only; never log or echo the reason text.
+            unconfirmed = ("the dismissal is UNCONFIRMED, call list_human_questions before "
+                           "repeating it")
+            try:
+                r = await c.post(f"{BASE}/api/owner-ops/human-questions/dismiss", json=body)
+            except httpx.HTTPError as exc:
+                if dry_run is True:
+                    return _err(504, f"transport error ({type(exc).__name__}); a dry run changes "
+                                     "nothing, it is safe to repeat")
+                return _err(504, f"transport error before a response arrived; {unconfirmed} "
+                                 f"({type(exc).__name__})")
+            if r.status_code >= 500 and dry_run is not True:
+                # A gateway 502/503/504 can hide a dismissal the backend already applied.
+                return _err(r.status_code, f"{unconfirmed} (HTTP {r.status_code})")
+            if r.status_code != 200:
+                return _err(r.status_code, r.text)
+            try:
+                payload = r.json()
+            except ValueError:
+                if dry_run is True:
+                    return _err(502, "unreadable dry-run response; nothing was changed")
+                return _err(502, f"unreadable success response; {unconfirmed}")
+            return _ok(payload)
         if name == "list_errored_agents":
             own_run_id = _caller_run_id(args)
             if not own_run_id:

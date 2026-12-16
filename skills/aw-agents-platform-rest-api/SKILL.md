@@ -63,6 +63,16 @@ jq -r '.[0].graph.edges[]? | "\(.source) -> \(.target)"' .tmp/ap-rest/agent-flow
 Same recipe for `/api/supervisions`, `/api/runs`, `/api/me`, or a route you
 are actively adding and want to curl-test before it has an MCP wrapper.
 
+## Owner-only human-question routes
+
+`POST /api/owner-ops/human-questions/list` and `POST /api/owner-ops/human-questions/dismiss`
+back the `list_human_questions` and `owner_dismiss_human_questions` MCP tools, which replace the
+REST + service-token recipe for listing and bulk-dismissing waiting questions. The caller is the
+`run_id` in the body (the owner's Telegram session); every denial is the same 404. Dismiss takes
+`ids` or `older_than_days` + `kind`, a required `reason` and `dry_run`. Age alone never moves a
+card (comment only); `ids`, or age with `kind=card_need_human`, move it. Not a general API: do
+not call it from a coder run.
+
 ## Owner-only errored-agent routes
 
 `POST /api/owner-ops/errored-agents/list` and `POST /api/owner-ops/runs/{run_id}/retry` back the

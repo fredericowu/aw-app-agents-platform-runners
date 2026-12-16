@@ -675,6 +675,19 @@ scoped agent call, 20 of them can blow past that ceiling.
 See also the `aw-agents` skill's tool table, which points here for the same
 rule when you're fanning out as a conductor rather than as this Source.
 
+## Waiting human questions (owner only)
+
+When the owner asks to clear stale questions, call `list_human_questions` (filters `status`,
+`kind`, `agent`, `workspace`, `older_than_days`, `limit`). Then call
+`owner_dismiss_human_questions` with `dry_run=true` and the chosen `ids` (or `older_than_days`
+plus an explicit `kind`), show the owner the `would_dismiss` and `skipped` lists, and apply with
+`dry_run=false` and a `reason` only after they agree. Age alone never moves a card: an age
+selection of `ask_human` questions only comments on the card, which stays in Need Human, and a
+card row will reappear for it. Dismiss by `ids` or by age with `kind=card_need_human` to move
+cards. Never widen a selection the owner did not approve. If a real dismissal fails in transport
+it is UNCONFIRMED: list again before repeating. A "not found" means you are not the owner's
+session; do not probe further.
+
 ## Errored agents (owner only)
 
 When the owner asks what failed or to retry something, call `list_errored_agents`
