@@ -100,3 +100,28 @@ def test_backend_refusals_are_surfaced_verbatim(monkeypatch):
     _, out = _call(monkeypatch, "owner_dismiss_human_questions", {"older_than_days": 2, "reason": "x"},
                    handler=lambda r: httpx.Response(400, text='{"detail":"age selection needs an explicit kind"}'))
     assert "400" in out[0].text and "explicit kind" in out[0].text
+
+
+def test_dismiss_rejects_non_boolean_dry_run_without_posting(monkeypatch):
+    for bad in (None, "false", 0):
+        seen, out = _call(monkeypatch, "owner_dismiss_human_questions",
+                          {"ids": ["a"], "reason": "x", "dry_run": bad})
+        assert not seen and "dry_run must be a boolean" in out[0].text
+
+
+def test_dismiss_defaults_dry_run_false_explicitly(monkeypatch):
+    seen, _ = _call(monkeypatch, "owner_dismiss_human_questions", {"ids": ["a"], "reason": "x"})
+    assert json.loads(seen[0].content)["dry_run"] is False
+
+
+def test_dismiss_forwards_malformed_selectors_verbatim(monkeypatch):
+    seen, _ = _call(monkeypatch, "owner_dismiss_human_questions",
+                    {"ids": "", "older_than_days": 5, "kind": "card_need_human", "reason": "x"})
+    assert json.loads(seen[0].content)["ids"] == ""
+
+
+def test_dismiss_rejects_listing_only_filters_without_posting(monkeypatch):
+    for k, v in (("agent", "coder"), ("status", "pending"), ("limit", 3)):
+        seen, out = _call(monkeypatch, "owner_dismiss_human_questions",
+                          {k: v, "older_than_days": 5, "kind": "ask_human", "reason": "x"})
+        assert not seen and "ids" in out[0].text

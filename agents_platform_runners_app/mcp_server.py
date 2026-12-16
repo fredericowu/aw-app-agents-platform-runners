@@ -4156,13 +4156,19 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             reason = args.get("reason")
             if not isinstance(reason, str) or not reason.strip():
                 return _err(400, "reason is required")
-            body = {"run_id": own_run_id, "reason": reason}
+            unsupported = [k for k in ("agent", "status", "limit") if k in args]
+            if unsupported:
+                return _err(400, f"{', '.join(unsupported)} cannot scope a dismissal; pass the "
+                                 "explicit `ids` from list_human_questions instead")
+            dry_run = args.get("dry_run", False)
+            if not isinstance(dry_run, bool):
+                return _err(400, "dry_run must be a boolean")
+            body = {"run_id": own_run_id, "reason": reason, "dry_run": dry_run}
+            # Forward supplied selectors verbatim so the backend rejects malformed ones
+            # instead of this wrapper widening the selection by dropping them.
             for k in ("ids", "older_than_days", "kind", "workspace"):
-                if args.get(k) not in (None, ""):
+                if k in args:
                     body[k] = args[k]
-            dry_run = args.get("dry_run")
-            if dry_run is not None:
-                body["dry_run"] = dry_run
             # Identity is the run id only; never log or echo the reason text.
             unconfirmed = ("the dismissal is UNCONFIRMED, call list_human_questions before "
                            "repeating it")
