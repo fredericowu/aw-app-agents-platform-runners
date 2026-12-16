@@ -869,6 +869,12 @@ ATTENTION_DEFAULT_LIMIT = 25
 ATTENTION_CONCURRENCY = 4
 # The route answers `pending` after 24s; a provisional annotation lands first.
 ATTENTION_PROVISIONAL_AFTER_S = 20.0
+# How long the sweep-attention / sweep-planned routes wait for their work before answering a
+# truthful ``pending``. The workflow's http node gives up at 30s; iteration 202 answered at 30.8s
+# against a 24s guard (the timer fired ~7s late, cause unconfirmed), so the guard keeps a margin
+# of 15s: late timers up to that are absorbed. Work not finished by then continues in the
+# background and reconciles through the iteration ledger.
+RESPONSE_GUARD_S = 15.0
 ATTENTION_QUESTIONS_TIMEOUT_S = 8.0
 PENDING_QUESTIONS_LIMIT = 500
 

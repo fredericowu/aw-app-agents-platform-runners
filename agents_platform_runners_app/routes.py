@@ -174,7 +174,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
     @app.post("/kanban/sweep-attention", dependencies=[Depends(require_execute_secret)])
     async def sweep_attention(data: dict = Body(default_factory=dict)) -> dict:
         """One driver run per card the board says needs attention (the
-        ``kanban-sweep`` workflow's dispatch step). Waits up to 24s for the
+        ``kanban-sweep`` workflow's dispatch step). Waits up to ``RESPONSE_GUARD_S`` for the
         per-card results, then answers ``pending`` and lets the dispatches
         finish in the background."""
         token = cfg.get("agents_platform_token")
@@ -213,7 +213,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         task = asyncio.create_task(_run())
         attention_tasks.add(task)
         task.add_done_callback(attention_tasks.discard)
-        done, _ = await asyncio.wait({task}, timeout=24)
+        done, _ = await asyncio.wait({task}, timeout=kanban_dispatch.RESPONSE_GUARD_S)
         if not done:
             return {"ok": True, "pending": True,
                     "detail": "dispatches still running; check list_runs for the driver runs"}
@@ -235,7 +235,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         With ``iteration_plan_slug`` naming a running iteration, both modes record one row per
         evaluated candidate on that iteration's intake record (see ``ledger`` in the result);
         live acts only on rows AP-MT accepted, else ``ledger_blind`` and no board write.
-        Like sweep-attention it answers ``pending`` after 24s and lets the tick finish."""
+        Like sweep-attention it answers ``pending`` after ``RESPONSE_GUARD_S`` and lets the tick finish."""
         token = cfg.get("agents_platform_token")
         workspace = kanban_dispatch._this_workspace()
         if not token:
@@ -270,7 +270,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         task = asyncio.create_task(_run())
         planned_tasks.add(task)
         task.add_done_callback(planned_tasks.discard)
-        done, _ = await asyncio.wait({task}, timeout=24)
+        done, _ = await asyncio.wait({task}, timeout=kanban_dispatch.RESPONSE_GUARD_S)
         if not done:
             return {"ok": True, "pending": True,
                     "detail": "intake still running; its result is on the iteration ledger and the cards"}
