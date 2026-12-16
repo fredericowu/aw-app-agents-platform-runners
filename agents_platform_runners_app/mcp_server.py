@@ -932,7 +932,7 @@ async def _list_tools() -> list[Tool]:
                           "rules. Oldest first. Works only from the owner's Telegram session; "
                           "any other caller gets the same generic 'not found'. Read-only."),
              inputSchema={"type": "object",
-                          "properties": {"older_than_days": {"type": "integer", "minimum": 1,
+                          "properties": {"older_than_days": {"type": "integer", "minimum": 1, "maximum": 36500,
                                                              "description": "Only failures that ended more than this many days ago."},
                                          "agent": {"type": "string", "description": "Agent slug."},
                                          "workspace": {"type": "string"},
@@ -4114,14 +4114,24 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             if args.get("mode"):
                 body["mode"] = args["mode"]
             # Identity is the run id only; never log or echo the reason text.
+            unconfirmed = ("the retry is UNCONFIRMED, call list_errored_agents before "
+                           "repeating it")
             try:
                 r = await c.post(f"{BASE}/api/owner-ops/runs/{quote(target, safe='')}/retry",
                                  json=body)
             except httpx.HTTPError as exc:
-                return _err(504, "transport error before a response arrived; the retry is "
-                                 "UNCONFIRMED, call list_errored_agents before repeating it "
+                return _err(504, f"transport error before a response arrived; {unconfirmed} "
                                  f"({type(exc).__name__})")
-            return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+            if r.status_code >= 500:
+                # A gateway 502/503/504 can hide a retry the backend already started.
+                return _err(r.status_code, f"{unconfirmed} (HTTP {r.status_code})")
+            if r.status_code != 200:
+                return _err(r.status_code, r.text)
+            try:
+                payload = r.json()
+            except ValueError:
+                return _err(502, f"unreadable success response; {unconfirmed}")
+            return _ok(payload)
         if name == "mark_flow_done":
             own_run_id = _caller_run_id(args)
             if not own_run_id:

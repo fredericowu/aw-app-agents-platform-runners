@@ -81,3 +81,15 @@ def test_backend_404_is_surfaced(monkeypatch):
     _, out = _call(monkeypatch, "owner_retry_run", {"run_id": "r", "reason": "x"},
                    handler=lambda r: httpx.Response(404, text='{"detail":"not found"}'))
     assert "404" in out[0].text
+
+
+def test_retry_gateway_5xx_and_unreadable_200_say_unconfirmed(monkeypatch):
+    for resp in (httpx.Response(504, text="gateway timeout"), httpx.Response(200, content=b"")):
+        _, out = _call(monkeypatch, "owner_retry_run", {"run_id": "r", "reason": "x"},
+                       handler=lambda r, resp=resp: resp)
+        assert "UNCONFIRMED" in out[0].text and "list_errored_agents" in out[0].text
+
+
+def test_list_schema_exposes_backend_age_ceiling():
+    tools = {t.name: t for t in asyncio.run(mcp_server._list_tools())}
+    assert tools["list_errored_agents"].inputSchema["properties"]["older_than_days"]["maximum"] == 36500
