@@ -235,7 +235,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         With ``iteration_plan_slug`` naming a running iteration, both modes record one row per
         evaluated candidate on that iteration's intake record (see ``ledger`` in the result);
         live acts only on rows AP-MT accepted, else ``ledger_blind`` and no board write.
-        Like sweep-attention it answers ``pending`` after ``RESPONSE_GUARD_S`` and lets the tick finish."""
+        Like sweep-attention it answers ``pending`` after ``PLANNED_RESPONSE_GUARD_S`` and lets the tick finish."""
         token = cfg.get("agents_platform_token")
         workspace = kanban_dispatch._this_workspace()
         if not token:
@@ -270,7 +270,7 @@ def build_routes(config: dict | None = None, *, kanban_sweep_status: dict | None
         task = asyncio.create_task(_run())
         planned_tasks.add(task)
         task.add_done_callback(planned_tasks.discard)
-        done, _ = await asyncio.wait({task}, timeout=kanban_dispatch.RESPONSE_GUARD_S)
+        done, _ = await asyncio.wait({task}, timeout=kanban_dispatch.PLANNED_RESPONSE_GUARD_S)
         if not done:
             return {"ok": True, "pending": True,
                     "detail": "intake still running; its result is on the iteration ledger and the cards"}

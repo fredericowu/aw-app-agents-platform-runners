@@ -141,3 +141,11 @@ def test_fast_sweep_still_returns_the_full_result(monkeypatch):
     monkeypatch.setattr(kd, "RESPONSE_GUARD_S", 0.5)
     r = TestClient(build_routes(dict(CFG))).post("/kanban/sweep-attention", json={}, headers=H)
     assert r.json().get("pending") is None and r.json()["dispatched"] == 1
+
+
+def test_provisional_ledger_write_precedes_the_pending_answer():
+    assert kd.ATTENTION_PROVISIONAL_AFTER_S < kd.RESPONSE_GUARD_S
+
+
+def test_planned_route_keeps_its_original_wait():
+    assert kd.PLANNED_RESPONSE_GUARD_S == 24.0
