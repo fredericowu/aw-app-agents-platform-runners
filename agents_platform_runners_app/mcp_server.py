@@ -922,6 +922,41 @@ async def _list_tools() -> list[Tool]:
                                          "reason": {"type": "string",
                                                     "description": "Why no answer is needed (1 to 500 characters)."}},
                           "required": ["question_id", "reason"]}),
+        Tool(name="list_errored_agents",
+             description=("OWNER ONLY. List agents whose newest run failed and that nothing "
+                          "has picked up since: the session's newest run is an error (or an "
+                          "infrastructure cancellation) with no later, queued or running run. "
+                          "Each item has agent, session_id, run_id, workspace, card_id, a short "
+                          "scrubbed error, failure_class, ended_at, age_days and `retry` "
+                          "{eligible, mode, reason_code} from the platform's static retry "
+                          "rules. Oldest first. Works only from the owner's Telegram session; "
+                          "any other caller gets the same generic 'not found'. Read-only."),
+             inputSchema={"type": "object",
+                          "properties": {"older_than_days": {"type": "integer", "minimum": 1,
+                                                             "description": "Only failures that ended more than this many days ago."},
+                                         "agent": {"type": "string", "description": "Agent slug."},
+                                         "workspace": {"type": "string"},
+                                         "limit": {"type": "integer", "minimum": 1,
+                                                   "description": "Default 50, max 200."}}}),
+        Tool(name="owner_retry_run",
+             description=("OWNER ONLY. Retry ONE failed run (run_id from list_errored_agents) "
+                          "using the platform's single retry policy. One run per call: no list, "
+                          "no bulk. `reason` (1 to 500 characters) is recorded in the audit and "
+                          "as a comment on the run's Kanban card. `mode` is optional "
+                          "(continue | replay); leave it out to take the platform default. "
+                          "Returns {run_id, retried_from, mode}, or {refused: true, reason_code, "
+                          "detail} when the platform will not retry it (for example it is still "
+                          "live on its session). Works only from the owner's Telegram session; "
+                          "any other caller gets the same generic 'not found'. If the call "
+                          "fails in transport the retry is UNCONFIRMED: call list_errored_agents "
+                          "before repeating it."),
+             inputSchema={"type": "object",
+                          "properties": {"run_id": {"type": "string",
+                                                    "description": "Id of the failed run to retry."},
+                                         "reason": {"type": "string",
+                                                    "description": "Why you are retrying it (1 to 500 characters)."},
+                                         "mode": {"type": "string", "enum": ["continue", "replay"]}},
+                          "required": ["run_id", "reason"]}),
         Tool(name="mark_flow_done",
              description=("Agentic-flow action: declare the task you were dispatched to do "
                           "FINISHED — the third terminal action, alongside calling another "
@@ -4053,6 +4088,39 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
                 return _err(504, "transport error before a response arrived; the dismissal is "
                                  "UNCONFIRMED, check the question's status before "
                                  f"retrying ({type(exc).__name__})")
+            return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+        if name == "list_errored_agents":
+            own_run_id = _caller_run_id(args)
+            if not own_run_id:
+                return _err(400, "Could not identify this run — this tool only works inside a docker CLI agent run.")
+            body = {"run_id": own_run_id}
+            for k in ("older_than_days", "agent", "workspace", "limit"):
+                if args.get(k) not in (None, ""):
+                    body[k] = args[k]
+            r = await c.post(f"{BASE}/api/owner-ops/errored-agents/list", json=body)
+            return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+        if name == "owner_retry_run":
+            own_run_id = _caller_run_id(args)
+            if not own_run_id:
+                return _err(400, "Could not identify this run — this tool only works inside a docker CLI agent run.")
+            raw_id = args.get("run_id")
+            target = raw_id.strip() if isinstance(raw_id, str) else ""
+            if not target:
+                return _err(400, "run_id is required")
+            reason = args.get("reason")
+            if not isinstance(reason, str) or not reason.strip():
+                return _err(400, "reason is required")
+            body = {"run_id": own_run_id, "reason": reason}
+            if args.get("mode"):
+                body["mode"] = args["mode"]
+            # Identity is the run id only; never log or echo the reason text.
+            try:
+                r = await c.post(f"{BASE}/api/owner-ops/runs/{quote(target, safe='')}/retry",
+                                 json=body)
+            except httpx.HTTPError as exc:
+                return _err(504, "transport error before a response arrived; the retry is "
+                                 "UNCONFIRMED, call list_errored_agents before repeating it "
+                                 f"({type(exc).__name__})")
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "mark_flow_done":
             own_run_id = _caller_run_id(args)

@@ -675,6 +675,17 @@ scoped agent call, 20 of them can blow past that ceiling.
 See also the `aw-agents` skill's tool table, which points here for the same
 rule when you're fanning out as a conductor rather than as this Source.
 
+## Errored agents (owner only)
+
+When the owner asks what failed or to retry something, call `list_errored_agents`
+(filters `older_than_days`, `agent`, `workspace`, `limit`): each item names the failed
+`run_id`, a short error and whether a retry is `eligible`. Retry ONE run at a time with
+`owner_retry_run(run_id, reason)`; `reason` is required and is recorded on the card. Never loop
+over the list: retry only the runs the owner named. A `refused` result carries the platform's
+`reason_code`; report it, do not work around it. If `owner_retry_run` fails in transport the
+retry is UNCONFIRMED: list errored agents again before repeating. A "not found" means you are
+not the owner's session (or the run is not in this workspace); do not probe further.
+
 ## Quick reference
 
 | What you want | How |

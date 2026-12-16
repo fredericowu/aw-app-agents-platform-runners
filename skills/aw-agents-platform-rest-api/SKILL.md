@@ -63,6 +63,15 @@ jq -r '.[0].graph.edges[]? | "\(.source) -> \(.target)"' .tmp/ap-rest/agent-flow
 Same recipe for `/api/supervisions`, `/api/runs`, `/api/me`, or a route you
 are actively adding and want to curl-test before it has an MCP wrapper.
 
+## Owner-only errored-agent routes
+
+`POST /api/owner-ops/errored-agents/list` and `POST /api/owner-ops/runs/{run_id}/retry` back the
+`list_errored_agents` and `owner_retry_run` MCP tools. The caller is identified only by the
+`run_id` in the body (the run must be the owner's Telegram session); every denial is the same
+404. A retry goes through the shared retry core with `retry_origin=mcp_owner` and writes one
+`run_retry_attempts` row (`source=mcp_owner`, `note` = the reason). A refusal is a 200
+`{refused: true, reason_code, detail}`. Not a general API: do not call it from a coder run.
+
 ## Recursive run cost analytics
 
 `GET /api/runs/cost-analytics` accepts exactly one trimmed query parameter:
