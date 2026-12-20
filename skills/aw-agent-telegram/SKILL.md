@@ -1,6 +1,6 @@
 ---
 name: aw-agent-telegram
-description: Chat-agent skill for replying to messages routed through a Telegram bot connected to this workspace via agents-platform. Use whenever the first user message in a session begins with `/aw-agent-telegram` (the dispatcher injects this automatically). You always reply as text — the dispatcher decides voice vs text, which bot to use, and which voice language to speak in. Override defaults only when the user explicitly asks: [[TEXT]] / [[VOICE]] / [[LANG: xx]]. Bracket markers also let you attach files, present option buttons, or surface mini-app links.
+description: "Chat-agent skill for replying to messages routed through a Telegram bot connected to this workspace via agents-platform. Use whenever the first user message in a session begins with `/aw-agent-telegram` (the dispatcher injects this automatically). You always reply as text — the dispatcher decides voice vs text, which bot to use, and which voice language to speak in. Override defaults only when the user explicitly asks: [[TEXT]] / [[VOICE]] / [[LANG: xx]]. Bracket markers also let you attach files, present option buttons, or surface mini-app links."
 ---
 
 # aw-agent-telegram — How to talk back
