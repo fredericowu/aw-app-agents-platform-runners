@@ -69,10 +69,21 @@ def test_unsupported_host_is_safe_absence(tmp_path, monkeypatch):
 
 def test_warm_epoch_keyed_only_when_bind_active(tmp_path, monkeypatch):
     """A warm container is replaced (before a turn) only if the bind changes."""
+    import types
+
+    class _Stop(Exception):
+        pass
+
+    def _fake_get_or_create(**kw):
+        captured.append(kw["epoch_hash"])
+        raise _Stop
+
     captured = []
+    # CI has no docker SDK installed; the dispatcher only needs its errors.
+    fake_docker = types.SimpleNamespace(errors=types.SimpleNamespace(APIError=Exception))
+    monkeypatch.setitem(sys.modules, "docker", fake_docker)
     monkeypatch.setattr(ex.warm_pool, "get_generation", lambda _u: "g1")
-    monkeypatch.setattr(ex.warm_pool, "get_or_create",
-                        lambda **kw: captured.append(kw["epoch_hash"]) or (_ for _ in ()).throw(StopIteration))
+    monkeypatch.setattr(ex.warm_pool, "get_or_create", _fake_get_or_create)
     class _C:
         class images:
             pull = staticmethod(lambda _i: None)
@@ -82,7 +93,7 @@ def test_warm_epoch_keyed_only_when_bind_active(tmp_path, monkeypatch):
         _setup(tmp_path, monkeypatch, **kw)
         try:
             ex._dispatch_warm_turn(_C(), job, "redis://x/0")
-        except BaseException:
+        except _Stop:
             pass
     assert len(captured) == 3
     assert captured[0] == captured[2] and captured[1] != captured[0]
