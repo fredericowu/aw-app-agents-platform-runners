@@ -1539,6 +1539,38 @@ def job_workspace_access(job: dict) -> bool:
     return bool((job.get("permissions") or {}).get("workspace_access", False))
 
 
+#: Where published remote folders appear inside a workspace-access agent.
+REMOTE_FOLDERS_TARGET = "/workspace-remote"
+#: Read-only AND rslave: read-only is enforced by the FUSE mount itself, the
+#: bind adds a second layer; rslave lets mounts made after this container
+#: started (and their removal) propagate in, and nothing propagates back out.
+REMOTE_FOLDERS_MODE = "ro,rslave"
+
+
+def remote_folders_source() -> str | None:
+    """Host path of the shared remote-mount root, or ``None`` (unsupported).
+
+    Same contract as aw-workspace core's ``remote_mounts.host_root``: the
+    host path is exported as ``AW_REMOTE_MOUNTS_ROOT`` only after
+    aw-remote-host proved the root propagates, and the root must also be
+    visible inside the workspace container. Anything missing means no bind
+    at all -- no mapped-folder or other fallback, no device, no capability.
+    """
+    value = os.environ.get("AW_REMOTE_MOUNTS_ROOT", "").strip()
+    if not value or not os.path.isabs(value):
+        return None
+    home = os.environ.get("AW_WORKSPACE_HOME") or f"{WORKSPACE_CONTAINER_DIR}/.aw-workspace"
+    if not os.path.isdir(os.path.join(home, "mounts")):
+        return None
+    return os.path.normpath(value)
+
+
+def job_remote_folders_source(job: dict) -> str | None:
+    """The bind source for ``job``: only agents with workspace access get it."""
+    return remote_folders_source() if job_workspace_access(job) else None
+
+
+
 def _spawn_error_line(stage: str, detail: object) -> str:
     """The `spawn_error` result frame. AP-MT builds its cli.error from
     `errors[]`, not `result`, so the text must ride in both — otherwise the
@@ -2749,6 +2781,11 @@ def _build_container_kwargs(job: dict, client=None, *, stage_prompt: bool = True
     # CliLLM's mount_cwd.
     if WORKSPACE_HOST_DIR and _workspace_access():
         volumes[WORKSPACE_HOST_DIR.rstrip("/")] = {"bind": "/opt/aw-workspace", "mode": "rw"}
+        # Published remote folders (design-aw-app-filesystem-v1): read-only,
+        # same workspace-access gate. Absent when the host does not support it.
+        _remote = remote_folders_source()
+        if _remote:
+            volumes[_remote] = {"bind": REMOTE_FOLDERS_TARGET, "mode": REMOTE_FOLDERS_MODE}
 
     # "docker" and "tmp_access" mirror executor.py's _perm_volumes entries of
     # the same name. They were dropped on this path entirely — a config could
@@ -3605,6 +3642,13 @@ def _dispatch_warm_turn(client, job: dict, redis_url: str, r=None) -> None:
                               "disallowed": list(job.get("disallowed_tools") or [])})
         launch_key = json.dumps(key_parts).encode()
         epoch = f"{epoch}:{hashlib.sha256(launch_key).hexdigest()}"
+
+    # The bind is fixed at container creation. Key the epoch on it (only when
+    # active, so unaffected agents keep their key): a warm container created
+    # without it is replaced on its next turn, never mid-turn.
+    _remote = job_remote_folders_source(job)
+    if _remote:
+        epoch = f"{epoch}:rf{hashlib.sha256(_remote.encode()).hexdigest()[:12]}"
 
     image = f"{REGISTRY}/{IMAGE_PREFIX}-{cli}:{DEFAULT_TAG}"
     try:
