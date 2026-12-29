@@ -2041,6 +2041,44 @@ async def _list_tools() -> list[Tool]:
                                          "event_id": {"type": "string",
                                                       "description": "Return exactly this one event in full (no per-string cap), searched within the newest 500 events, or after events_after_ts/events_after_id when given."}},
                           "required": ["run_id"]}),
+        Tool(name="tool_call_report",
+             description=("Drill into ONE tool's individual calls, with their parameters and "
+                          "stored response. Two modes. LIST (default): newest-first calls of "
+                          "`tool` (the canonical name shown in the Tool analytics chart, e.g. "
+                          "`Bash` or `mcp__server__x`; both spellings of an MCP tool are "
+                          "matched) with run/session/agent, duration and error flag, "
+                          "paginated by the returned `next` cursor (pass its before_ts + "
+                          "before_id back). `count_only=true` returns just the total. "
+                          "DETAIL: pass `run_id` + `event_id` (from a list row) to get that "
+                          "call's scrubbed params and response preview. Secrets are redacted "
+                          "server-side. The response preview is the stored one, which is "
+                          "itself capped at capture time; `truncated`/`may_be_truncated` say "
+                          "so. Scoped to your own tenant by your identity token; there is no "
+                          "tenant parameter. Requires a backend that has "
+                          "GET /api/runs/tool-calls."),
+             inputSchema={"type": "object",
+                          "properties": {
+                              "tool": {"type": "string",
+                                  "description": "Canonical tool name (list mode)."},
+                              "run_id": {"type": "string",
+                                  "description": "Detail mode: the call's run id."},
+                              "event_id": {"type": "string",
+                                  "description": "Detail mode: the call's event id."},
+                              "count_only": {"type": "boolean",
+                                  "description": "List mode: total only. Default false."},
+                              "agent_slug": {"type": "string"},
+                              "model_slug": {"type": "string"},
+                              "since": {"type": "string", "description": "ISO8601."},
+                              "until": {"type": "string", "description": "ISO8601."},
+                              "limit": {"type": "integer",
+                                  "description": "Page size. Default 20, max 50."},
+                              "before_ts": {"type": "string",
+                                  "description": "Cursor from the previous page's `next`."},
+                              "before_id": {"type": "string",
+                                  "description": "Cursor from the previous page's `next`."},
+                              "max_chars": {"type": "integer",
+                                  "description": "Detail mode: cap per params/response "
+                                                 "text. Default 4000, max 20000."}}}),
         Tool(name="tool_usage_metrics",
              description=("Tool-usage METRICS across runs: counts and per-call metadata "
                           "only — tool name, run/session/agent, timestamp, duration. "
@@ -4665,6 +4703,26 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             except (httpx.RequestError, ValueError) as exc:
                 run["events_error"] = {"reason": type(exc).__name__}
             return _ok(run)
+        if name == "tool_call_report":
+            if args.get("run_id") or args.get("event_id"):
+                if not (args.get("run_id") and args.get("event_id")):
+                    return _err(400, "detail mode needs both run_id and event_id")
+                mc = min(max(int(args.get("max_chars") or 4000), 100), 20000)
+                r = await c.get(
+                    f"{BASE}/api/runs/{quote(str(args['run_id']), safe='')}/tool-calls/"
+                    f"{quote(str(args['event_id']), safe='')}", params={"max_chars": str(mc)})
+                return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
+            if not args.get("tool"):
+                return _err(400, "tool is required in list mode (or pass run_id + event_id)")
+            params = {"tool": args["tool"]}
+            if args.get("count_only"):
+                params["count_only"] = "true"
+            for k in ("agent_slug", "model_slug", "since", "until", "before_ts", "before_id"):
+                if args.get(k):
+                    params[k] = str(args[k])
+            params["limit"] = str(min(max(int(args.get("limit") or 20), 1), 50))
+            r = await c.get(f"{BASE}/api/runs/tool-calls", params=params)
+            return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "tool_usage_metrics":
             params = {}
             if args.get("count_only"):

@@ -589,6 +589,12 @@ are null because the event telemetry cannot attribute tokens defensibly; the
 tool never fabricates a split. Use `run_tree` for one run's execution hierarchy
 and hop/budget rollup. Use `tool_usage_metrics` to count or enumerate tool-call
 metadata across an arbitrary time/filter window without recursive discovery.
+Use `tool_call_report` to drill into one tool's individual calls: list mode
+(`tool`, optional `count_only`, `agent_slug`/`model_slug`/`since`/`until`, cursor
+`before_ts`+`before_id`, `limit` max 50), or detail mode (`run_id`+`event_id`)
+for that call's scrubbed params and stored response preview (`max_chars` default
+4000, max 20000). Tenant comes from your identity; secrets are redacted
+server-side; a 404 means the backend predates the endpoint.
 
 **Fanning out the same task across many known items** (N repos, N files) —
 don't loop `run_agent_async` one at a time. See the `aw-agent-telegram`
