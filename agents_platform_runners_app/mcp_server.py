@@ -2049,6 +2049,8 @@ async def _list_tools() -> list[Tool]:
                           "matched) with run/session/agent, duration and error flag, "
                           "paginated by the returned `next` cursor (pass its before_ts + "
                           "before_id back). `count_only=true` returns just the total. "
+                          "Without `since`/`until` only the LAST 30 DAYS (by run start) are "
+                          "searched, not all time; the response's `window` shows the range used. "
                           "DETAIL: pass `run_id` + `event_id` (from a list row) to get that "
                           "call's scrubbed params and response preview. Secrets are redacted "
                           "server-side. The response preview is the stored one, which is "
