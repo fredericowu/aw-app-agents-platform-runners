@@ -71,3 +71,15 @@ def test_404_from_older_backend_is_an_error(monkeypatch):
                       handler=lambda r: httpx.Response(404, text='{"detail":"Not Found"}'))
     body = json.loads(out[0].text)
     assert body["error"] is True and body["status"] == 404
+
+
+def test_non_numeric_limit_and_max_chars_are_a_clean_400(monkeypatch):
+    for args in ({"tool": "Bash", "limit": "abc"}, {"run_id": "r", "event_id": "e", "max_chars": "20 x"}):
+        seen, out = _call(monkeypatch, args)
+        body = json.loads(out[0].text)
+        assert not seen and body["error"] is True and "integer" in json.dumps(body)
+
+
+def test_description_states_the_30_day_default_window():
+    tools = {t.name: t for t in asyncio.run(mcp_server._list_tools())}
+    assert "30 days" in tools["tool_call_report"].description.lower()

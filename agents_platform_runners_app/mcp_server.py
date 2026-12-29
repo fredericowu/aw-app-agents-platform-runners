@@ -2049,6 +2049,8 @@ async def _list_tools() -> list[Tool]:
                           "matched) with run/session/agent, duration and error flag, "
                           "paginated by the returned `next` cursor (pass its before_ts + "
                           "before_id back). `count_only=true` returns just the total. "
+                          "Without `since`/`until` only the LAST 30 DAYS (by run start) are "
+                          "searched, not all time; the response's `window` shows the range used. "
                           "DETAIL: pass `run_id` + `event_id` (from a list row) to get that "
                           "call's scrubbed params and response preview. Secrets are redacted "
                           "server-side. The response preview is the stored one, which is "
@@ -4707,7 +4709,10 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             if args.get("run_id") or args.get("event_id"):
                 if not (args.get("run_id") and args.get("event_id")):
                     return _err(400, "detail mode needs both run_id and event_id")
-                mc = min(max(int(args.get("max_chars") or 4000), 100), 20000)
+                try:
+                    mc = min(max(int(args.get("max_chars") or 4000), 100), 20000)
+                except (TypeError, ValueError):
+                    return _err(400, "max_chars must be an integer")
                 r = await c.get(
                     f"{BASE}/api/runs/{quote(str(args['run_id']), safe='')}/tool-calls/"
                     f"{quote(str(args['event_id']), safe='')}", params={"max_chars": str(mc)})
@@ -4720,7 +4725,10 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
             for k in ("agent_slug", "model_slug", "since", "until", "before_ts", "before_id"):
                 if args.get(k):
                     params[k] = str(args[k])
-            params["limit"] = str(min(max(int(args.get("limit") or 20), 1), 50))
+            try:
+                params["limit"] = str(min(max(int(args.get("limit") or 20), 1), 50))
+            except (TypeError, ValueError):
+                return _err(400, "limit must be an integer")
             r = await c.get(f"{BASE}/api/runs/tool-calls", params=params)
             return _err(r.status_code, r.text) if r.status_code != 200 else _ok(r.json())
         if name == "tool_usage_metrics":
