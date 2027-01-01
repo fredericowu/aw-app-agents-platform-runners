@@ -17,10 +17,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from agents_platform_runners_app import mcp_server  # noqa: E402
 
 
-def _call(monkeypatch, args, handler=None):
+def _call(monkeypatch, args, handler=None, slug="manager", caller="caller-run", lookup=None,
+          allow_env=None, lookups=None):
+    """Returns (report-route requests only, result). The caller's own run lookup
+    is answered here (``slug``; or ``lookup`` for a custom response) and recorded
+    in ``lookups`` when given, so existing tests see only the proxied requests."""
     seen: list[httpx.Request] = []
+    monkeypatch.setattr(mcp_server, "_WARM_CURRENT_RUN_ID_PATH", "/nonexistent/current_run_id")
+    monkeypatch.delenv("AW_RUN_ID", raising=False)
+    if allow_env is None:
+        monkeypatch.delenv(mcp_server.TOOL_CALL_REPORT_ALLOWED_ENV, raising=False)
+    else:
+        monkeypatch.setenv(mcp_server.TOOL_CALL_REPORT_ALLOWED_ENV, allow_env)
+    if caller:
+        args = {**args, "_gateway_caller_run_id": caller}
 
     def wrapped(req: httpx.Request) -> httpx.Response:
+        if req.url.path == f"/api/runs/{caller}":
+            if lookups is not None:
+                lookups.append(req)
+            return (lookup or (lambda r: httpx.Response(200, json={"source_slug": slug})))(req)
         seen.append(req)
         return (handler or (lambda r: httpx.Response(200, json={"calls": []})))(req)
 
@@ -95,3 +111,104 @@ def test_detail_mode_is_a_single_proxy_request_to_the_tool_calls_route(monkeypat
                       handler=lambda r: httpx.Response(200, json=detail))
     assert len(seen) == 1 and seen[0].url.path == "/api/runs/r1/tool-calls/e1"
     assert json.loads(out[0].text)["params"] == detail["params"]
+
+
+_LIST = {"tool": "Bash"}
+_DETAIL = {"run_id": "r", "event_id": "e"}
+
+
+def _denied(out):
+    body = json.loads(out[0].text)
+    return body["error"] is True and body["status"] == 403
+
+
+def test_unlisted_agent_is_refused_before_any_report_request(monkeypatch):
+    for args in (_LIST, _DETAIL):
+        seen, out = _call(monkeypatch, args, slug="coder")
+        assert _denied(out) and not seen
+
+
+def test_listed_agents_are_proxied_as_before(monkeypatch):
+    for slug in ("manager", "telegram-sonnet-aw", "system-analyst", "debugger"):
+        seen, out = _call(monkeypatch, _LIST, slug=slug)
+        assert len(seen) == 1 and seen[0].url.path == "/api/runs/tool-calls"
+        assert "error" not in json.loads(out[0].text)
+
+
+def test_glob_does_not_match_a_lookalike(monkeypatch):
+    for slug in ("xtelegram-a", "manager2", "Manager"):
+        seen, out = _call(monkeypatch, _LIST, slug=slug)
+        assert _denied(out) and not seen
+
+
+def test_fails_closed(monkeypatch):
+    cases = {
+        "no caller": dict(caller=None),
+        "lookup 404": dict(lookup=lambda r: httpx.Response(404, text="nope")),
+        "lookup 500": dict(lookup=lambda r: httpx.Response(500, text="boom")),
+        "no slug": dict(lookup=lambda r: httpx.Response(200, json={"id": "x"})),
+        "null slug": dict(lookup=lambda r: httpx.Response(200, json={"source_slug": None})),
+        "non-json": dict(lookup=lambda r: httpx.Response(200, text="<html>")),
+        "non-dict json": dict(lookup=lambda r: httpx.Response(200, json=["manager"])),
+    }
+    for label, kw in cases.items():
+        seen, out = _call(monkeypatch, _LIST, **kw)
+        assert _denied(out) and not seen, label
+
+    def boom(req):
+        raise httpx.ConnectError("down")
+    seen, out = _call(monkeypatch, _LIST, lookup=boom)
+    assert _denied(out) and not seen
+
+
+def test_only_the_runs_own_slug_counts_not_the_parent(monkeypatch):
+    seen, out = _call(monkeypatch, _LIST, lookup=lambda r: httpx.Response(
+        200, json={"source_slug": "coder", "parent_run_id": "p", "parent_slug": "manager"}))
+    assert _denied(out) and not seen
+
+
+def test_override_replaces_default_and_empty_refuses_all(monkeypatch):
+    seen, out = _call(monkeypatch, _LIST, slug="coder", allow_env=json.dumps(["coder"]))
+    assert len(seen) == 1
+    seen, out = _call(monkeypatch, _LIST, slug="manager", allow_env=json.dumps(["coder"]))
+    assert _denied(out) and not seen
+    lookups: list = []
+    seen, out = _call(monkeypatch, _LIST, slug="manager", allow_env="[]", lookups=lookups)
+    assert _denied(out) and not seen
+    for bad in ("not json", '"manager"', "{}"):
+        seen, out = _call(monkeypatch, _LIST, slug="manager", allow_env=bad)
+        assert _denied(out) and not seen, bad
+
+
+def test_tenant_isolation_unchanged_for_an_allowed_caller(monkeypatch):
+    seen, _ = _call(monkeypatch, {**_LIST, "tenant": "forged", "tenant_id": "x", "workspace": "w"},
+                    slug="telegram-opus")
+    assert dict(seen[0].url.params) == {"tool": "Bash", "limit": "20"}
+
+
+def test_description_states_the_restriction():
+    tools = {t.name: t for t in asyncio.run(mcp_server._list_tools())}
+    assert "Restricted to an allow-list" in tools["tool_call_report"].description
+
+
+def test_plugin_bakes_allow_list_into_child_env_and_changes_mcp_json():
+    from agents_platform_runners_app import plugin
+    def env(cfg):
+        return plugin.build_mcp_servers(cfg)["agents-platform-runners"]["env"]
+    key = "AW_TOOL_CALL_REPORT_ALLOWED_AGENTS"
+    assert key not in env({})
+    assert json.loads(env({"tool_call_report_allowed_agents": "coder, qa-*"})[key]) == ["coder", "qa-*"]
+    assert key not in env({"tool_call_report_allowed_agents": "  "})  # blank = default
+    assert json.loads(env({"tool_call_report_allowed_agents": "none"})[key]) == []
+    a = json.dumps(plugin.build_mcp_servers({}), sort_keys=True)
+    b = json.dumps(plugin.build_mcp_servers({"tool_call_report_allowed_agents": "coder"}), sort_keys=True)
+    assert a != b  # a changed allow-list is a different mcp.json, so write_mcp_json rewrites it
+
+
+def test_write_mcp_json_rewrites_on_allow_list_change(tmp_path):
+    from agents_platform_runners_app import plugin
+    plugin.write_mcp_json(str(tmp_path), {})
+    f = next(tmp_path.rglob("mcp.json"))
+    before = f.read_text()
+    plugin.write_mcp_json(str(tmp_path), {"tool_call_report_allowed_agents": "coder"})
+    assert f.read_text() != before

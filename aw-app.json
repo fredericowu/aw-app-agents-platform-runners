@@ -1676,6 +1676,11 @@
         "x-secret": true,
         "description": "aw-backend identity JWT sent as Authorization: Bearer on every call to agents_platform_base \u2014 required, agents-platform-multitenant's require_identity() rejects unauthenticated requests with 401. Obtained automatically at activation from aw-backend's POST /api/workspaces/{slug}/identity-token (using this workspace's own host credential) and refreshed on a half-life schedule by a background watchdog \u2014 no manual minting needed. This field stays writable as a manual override / escape hatch (e.g. pointing at a different agents-platform-multitenant instance's own token)."
       },
+      "tool_call_report_allowed_agents": {
+        "type": "string",
+        "title": "tool_call_report allowed agents",
+        "description": "Comma-separated agent slugs (fnmatch globs allowed) whose runs may call the tool_call_report MCP tool, which returns tenant-wide tool inputs and outputs. Left unset: telegram-*, manager, system-analyst, debugger. A blank value is treated as unset (default list). Enter `none` to refuse every agent. Least privilege, not containment."
+      },
       "kb_base_url": {
         "type": "string",
         "default": "http://aw-app-kb:8000",

@@ -40,6 +40,7 @@ synchronous statement hits an ``await``), but an in-place mutation
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import hashlib
 import uuid
 import json
@@ -2057,7 +2058,8 @@ async def _list_tools() -> list[Tool]:
                           "itself capped at capture time; `truncated`/`may_be_truncated` say "
                           "so. Scoped to your own tenant by your identity token; there is no "
                           "tenant parameter. Requires a backend that has "
-                          "GET /api/runs/tool-calls."),
+                          "GET /api/runs/tool-calls. Restricted to an allow-list of agents "
+                          "(by the calling run's agent slug); others get a 403."),
              inputSchema={"type": "object",
                           "properties": {
                               "tool": {"type": "string",
@@ -3536,6 +3538,61 @@ def _caller_run_id(args: dict) -> str | None:
     return args.get("_gateway_caller_run_id") or os.environ.get("AW_RUN_ID")
 
 
+#: Who may call ``tool_call_report`` (tenant-wide tool params/responses). Matched
+#: with fnmatch against the calling run's own ``source_slug``. The stdio child
+#: gets an override through this env var (a JSON list, baked in by
+#: ``plugin.build_mcp_servers``); unset means this default.
+TOOL_CALL_REPORT_ALLOWED_ENV = "AW_TOOL_CALL_REPORT_ALLOWED_AGENTS"
+DEFAULT_TOOL_CALL_REPORT_ALLOWED = ("telegram-*", "manager", "system-analyst", "debugger")
+
+
+def _tool_call_report_allowed() -> list[str]:
+    """The allow-list. Malformed override => empty (refuse everyone)."""
+    raw = os.environ.get(TOOL_CALL_REPORT_ALLOWED_ENV)
+    if raw is None:
+        return list(DEFAULT_TOOL_CALL_REPORT_ALLOWED)
+    try:
+        val = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(val, list):
+        return []
+    return [str(x) for x in val if isinstance(x, str) and x.strip()]
+
+
+async def _tool_call_report_gate(c: httpx.AsyncClient, args: dict) -> list[TextContent] | None:
+    """None when the calling run's agent slug is allowed, else a 403 result.
+
+    Fails closed: no caller run id, a failed run lookup, or a run without a
+    source_slug all refuse. Only the run's own slug is checked, never its parent's.
+
+    The caller run id comes from ``_caller_run_id``; behind aw-mcp-gateway the
+    ``_gateway_caller_run_id`` argument is stripped and re-injected by the gateway
+    (upstream.py), so a model cannot name another run. Direct callers that bypass
+    the gateway are out of scope: this is least privilege, not containment.
+    """
+    denied = _err(403, "tool_call_report is restricted to specific agents; "
+                       "the calling agent is not on the allow-list.")
+    allowed = _tool_call_report_allowed()
+    rid = _caller_run_id(args)
+    if not allowed or not rid:
+        log.warning("tool_call_report refused: %s", "empty allow-list" if not allowed else "no caller run id")
+        return denied
+    try:
+        r = await c.get(f"{BASE}/api/runs/{quote(str(rid), safe='')}")
+        if r.status_code != 200:
+            log.warning("tool_call_report refused: caller run lookup returned %s", r.status_code)
+            return denied
+        slug = r.json().get("source_slug")
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        log.warning("tool_call_report refused: caller run lookup failed (%s)", type(exc).__name__)
+        return denied
+    if not isinstance(slug, str) or not slug:
+        log.warning("tool_call_report refused: caller run has no source_slug")
+        return denied
+    return None if any(fnmatch.fnmatchcase(slug, pat) for pat in allowed) else denied
+
+
 def _own_workspace() -> str:
     """This workspace's own slug — same source kanban_dispatch.py's
     ``_this_workspace()`` and runner_registration use
@@ -4706,6 +4763,8 @@ async def _dispatch_tool(name: str, arguments: dict[str, Any] | None) -> list[Te
                 run["events_error"] = {"reason": type(exc).__name__}
             return _ok(run)
         if name == "tool_call_report":
+            if (refused := await _tool_call_report_gate(c, args)) is not None:
+                return refused
             if args.get("run_id") or args.get("event_id"):
                 if not (args.get("run_id") and args.get("event_id")):
                     return _err(400, "detail mode needs both run_id and event_id")
