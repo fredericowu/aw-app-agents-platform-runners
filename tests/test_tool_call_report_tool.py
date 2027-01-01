@@ -83,3 +83,15 @@ def test_non_numeric_limit_and_max_chars_are_a_clean_400(monkeypatch):
 def test_description_states_the_30_day_default_window():
     tools = {t.name: t for t in asyncio.run(mcp_server._list_tools())}
     assert "30 days" in tools["tool_call_report"].description.lower()
+
+
+def test_detail_mode_is_a_single_proxy_request_to_the_tool_calls_route(monkeypatch):
+    """Proxy shape only: detail mode makes exactly one request, to the tool-calls route,
+    and returns the backend body as is. Secret scrubbing happens in the backend (AP-MT
+    event_scrub, covered by its own tests and a live probe), not in this tool."""
+    detail = {"event_id": "e1", "run_id": "r1", "tool_name": "Bash",
+              "params": {"text": '{"token": "[REDACTED]"}'}, "response": {"text": "ok"}}
+    seen, out = _call(monkeypatch, {"run_id": "r1", "event_id": "e1"},
+                      handler=lambda r: httpx.Response(200, json=detail))
+    assert len(seen) == 1 and seen[0].url.path == "/api/runs/r1/tool-calls/e1"
+    assert json.loads(out[0].text)["params"] == detail["params"]
