@@ -142,6 +142,19 @@ EXECUTION_INDEX_RETRY_SWEEP_INTERVAL_S = 3600.0
 _workspace_env = platform_base_mod.workspace_env
 
 
+def _tool_call_report_allow_env(config: dict) -> dict:
+    """Env entry for the tool_call_report allow-list override, or {} for the
+    child's built-in default. Written even when the list is empty (as the JSON
+    ``[]``, which the env-value filter below would otherwise drop) because an
+    empty list means "refuse everyone"."""
+    raw = (config or {}).get("tool_call_report_allowed_agents")
+    if raw is None:
+        return {}
+    items = raw if isinstance(raw, list) else str(raw).split(",")
+    names = [str(x).strip() for x in items if str(x).strip()]
+    return {"AW_TOOL_CALL_REPORT_ALLOWED_AGENTS": json.dumps(names)}
+
+
 def build_mcp_servers(config: dict) -> dict:
     """The ``mcpServers`` object this app's own root mcp.json should
     contain — one server, the ported agent_mcp.py, pointed at
@@ -151,6 +164,7 @@ def build_mcp_servers(config: dict) -> dict:
     config = config or {}
     base = platform_base_mod.resolve(config)
     token = config.get("agents_platform_token") or ""
+    env_allow = _tool_call_report_allow_env(config)
     return {
         "agents-platform-runners": {
             "enabled": True,
@@ -170,7 +184,7 @@ def build_mcp_servers(config: dict) -> dict:
             # is the gateway, not the workspace. Empty values are omitted
             # rather than written blank, so a missing one surfaces as the
             # upstream's own "not set" error instead of a 401 nobody can place.
-            "env": {k: v for k, v in {
+            "env": {**env_allow, **{k: v for k, v in {
                 "AGENTS_BASE": str(base),
                 "AGENTS_PLATFORM_TOKEN": str(token),
                 "AW_WORKSPACE_API_URL": _workspace_env("AW_WORKSPACE_API_URL"),
@@ -192,7 +206,7 @@ def build_mcp_servers(config: dict) -> dict:
                 # container, so nothing from this process's environment
                 # reaches it, same reason the four values above are baked in.
                 **otel_env_mod.child_env(),
-            }.items() if v},
+            }.items() if v}},
             # aw-mcp-gateway spawns stdio upstreams with cwd defaulting to its
             # own BASE_DIR (/app), which doesn't have this app's package on
             # sys.path — explicit cwd is required so `python3 -m

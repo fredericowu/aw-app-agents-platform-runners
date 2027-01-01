@@ -594,7 +594,9 @@ Use `tool_call_report` to drill into one tool's individual calls: list mode
 `before_ts`+`before_id`, `limit` max 50), or detail mode (`run_id`+`event_id`)
 for that call's scrubbed params and stored response preview (`max_chars` default
 4000, max 20000). Tenant comes from your identity; secrets are redacted
-server-side; a 404 means the backend predates the endpoint.
+server-side; a 404 means the backend predates the endpoint. Restricted to an
+allow-listed set of agents (telegram-*, manager, system-analyst, debugger by
+default); any other calling agent gets a 403.
 
 **Fanning out the same task across many known items** (N repos, N files) —
 don't loop `run_agent_async` one at a time. See the `aw-agent-telegram`
