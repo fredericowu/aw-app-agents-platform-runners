@@ -83,3 +83,22 @@ def test_non_numeric_limit_and_max_chars_are_a_clean_400(monkeypatch):
 def test_description_states_the_30_day_default_window():
     tools = {t.name: t for t in asyncio.run(mcp_server._list_tools())}
     assert "30 days" in tools["tool_call_report"].description.lower()
+
+
+def test_detail_mode_returns_redacted_params_and_makes_one_request(monkeypatch):
+    """Check 10 of apmt-tool-call-scrub-on-write-v1: the backend scrubs secret-bearing
+    params/results (sk-, Bearer, ghp_, token/password keys); this tool is a pure proxy,
+    makes exactly one request, to the tool-calls route, and adds nothing of its own."""
+    detail = {
+        "event_id": "e1", "run_id": "r1", "tool_name": "Bash",
+        "params": {"text": '{\n  "cmd": "curl",\n  "Authorization": "[REDACTED]",\n  "token": "[REDACTED]",\n'
+                           '  "password": "[REDACTED]",\n  "note": "[REDACTED] [REDACTED] [REDACTED]"\n}'},
+        "response": {"text": "got [REDACTED]"},
+    }
+    seen, out = _call(monkeypatch, {"run_id": "r1", "event_id": "e1"},
+                      handler=lambda r: httpx.Response(200, json=detail))
+    assert len(seen) == 1 and seen[0].url.path == "/api/runs/r1/tool-calls/e1"
+    text = out[0].text
+    assert "[REDACTED]" in text
+    for leak in ("sk-abcdefghijklmnop1234", "Bearer abcdef123456", "ghp_abcdefghijklmnop1234", "hunter2"):
+        assert leak not in text
