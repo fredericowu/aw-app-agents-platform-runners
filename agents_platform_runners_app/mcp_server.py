@@ -3565,21 +3565,30 @@ async def _tool_call_report_gate(c: httpx.AsyncClient, args: dict) -> list[TextC
 
     Fails closed: no caller run id, a failed run lookup, or a run without a
     source_slug all refuse. Only the run's own slug is checked, never its parent's.
+
+    The caller run id comes from ``_caller_run_id``; behind aw-mcp-gateway the
+    ``_gateway_caller_run_id`` argument is stripped and re-injected by the gateway
+    (upstream.py), so a model cannot name another run. Direct callers that bypass
+    the gateway are out of scope: this is least privilege, not containment.
     """
     denied = _err(403, "tool_call_report is restricted to specific agents; "
                        "the calling agent is not on the allow-list.")
     allowed = _tool_call_report_allowed()
     rid = _caller_run_id(args)
     if not allowed or not rid:
+        log.warning("tool_call_report refused: %s", "empty allow-list" if not allowed else "no caller run id")
         return denied
     try:
         r = await c.get(f"{BASE}/api/runs/{quote(str(rid), safe='')}")
         if r.status_code != 200:
+            log.warning("tool_call_report refused: caller run lookup returned %s", r.status_code)
             return denied
         slug = r.json().get("source_slug")
-    except (httpx.HTTPError, ValueError, AttributeError):
+    except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        log.warning("tool_call_report refused: caller run lookup failed (%s)", type(exc).__name__)
         return denied
     if not isinstance(slug, str) or not slug:
+        log.warning("tool_call_report refused: caller run has no source_slug")
         return denied
     return None if any(fnmatch.fnmatchcase(slug, pat) for pat in allowed) else denied
 

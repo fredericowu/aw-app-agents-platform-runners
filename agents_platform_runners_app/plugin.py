@@ -144,12 +144,15 @@ _workspace_env = platform_base_mod.workspace_env
 
 def _tool_call_report_allow_env(config: dict) -> dict:
     """Env entry for the tool_call_report allow-list override, or {} for the
-    child's built-in default. Written even when the list is empty (as the JSON
-    ``[]``, which the env-value filter below would otherwise drop) because an
-    empty list means "refuse everyone"."""
+    child's built-in default. A missing or blank/whitespace value means the
+    default (a cleared settings field must not lock everyone out); the literal
+    ``none`` (or an explicit list type that is empty) means refuse everyone.
+    Written as a JSON list so an empty list survives the env-value filter."""
     raw = (config or {}).get("tool_call_report_allowed_agents")
-    if raw is None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}
+    if isinstance(raw, str) and raw.strip().lower() == "none":
+        raw = []
     items = raw if isinstance(raw, list) else str(raw).split(",")
     names = [str(x).strip() for x in items if str(x).strip()]
     return {"AW_TOOL_CALL_REPORT_ALLOWED_AGENTS": json.dumps(names)}

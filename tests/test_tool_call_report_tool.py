@@ -198,7 +198,8 @@ def test_plugin_bakes_allow_list_into_child_env_and_changes_mcp_json():
     key = "AW_TOOL_CALL_REPORT_ALLOWED_AGENTS"
     assert key not in env({})
     assert json.loads(env({"tool_call_report_allowed_agents": "coder, qa-*"})[key]) == ["coder", "qa-*"]
-    assert json.loads(env({"tool_call_report_allowed_agents": ""})[key]) == []
+    assert key not in env({"tool_call_report_allowed_agents": "  "})  # blank = default
+    assert json.loads(env({"tool_call_report_allowed_agents": "none"})[key]) == []
     a = json.dumps(plugin.build_mcp_servers({}), sort_keys=True)
     b = json.dumps(plugin.build_mcp_servers({"tool_call_report_allowed_agents": "coder"}), sort_keys=True)
     assert a != b  # a changed allow-list is a different mcp.json, so write_mcp_json rewrites it

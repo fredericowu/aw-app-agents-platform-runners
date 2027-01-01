@@ -1679,7 +1679,7 @@
       "tool_call_report_allowed_agents": {
         "type": "string",
         "title": "tool_call_report allowed agents",
-        "description": "Comma-separated agent slugs (fnmatch globs allowed) whose runs may call the tool_call_report MCP tool, which returns tenant-wide tool inputs and outputs. Left unset: telegram-*, manager, system-analyst, debugger. An empty value refuses every agent. Least privilege, not containment."
+        "description": "Comma-separated agent slugs (fnmatch globs allowed) whose runs may call the tool_call_report MCP tool, which returns tenant-wide tool inputs and outputs. Left unset: telegram-*, manager, system-analyst, debugger. A blank value is treated as unset (default list). Enter `none` to refuse every agent. Least privilege, not containment."
       },
       "kb_base_url": {
         "type": "string",
